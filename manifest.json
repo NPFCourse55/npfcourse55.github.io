@@ -1,0 +1,17 @@
+{
+  "name": "NPF Course 55 App",
+  "short_name": "Course 55",
+  "description": "Register, contributions and notices for NPF Course 55.",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#edf0f6",
+  "theme_color": "#1d3f8f",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

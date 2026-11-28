@@ -8,6 +8,8 @@
 <title>NPF Course 55 App</title>
 <link rel="apple-touch-icon" href="icon.png">
 <link rel="icon" type="image/png" href="icon.png">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1d3f8f">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=Inter:wght@400;500;600&display=swap">
 <style>
 :root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
@@ -169,6 +171,9 @@ const STATUS={serving:'Serving',retired:'Retired',deceased:'Deceased'};
 const S={members:[],contacts:{},appeals:[],payouts:[],notices:[],meta:{},admin:false,loaded:false,problem:'',view:'home',q:'',filter:'all',appeal:null,payQ:''};
 S.got=new Set(); S.excos=[]; S.me=''; S.payFilter='all'; S.screen='loading'; S.rawMembers=[]; S.priv={}; S.requests=[]; S.admins=[]; S.applications=[]; S.claims=[]; S.claimsOn=false; S.claimsFor=''; S.need=6;
 const CONFIG={apiKey:"AIzaSyDIh1SAWJpgX6jH641iybN_ECrV1JJUrcE",authDomain:"npf-course-55.firebaseapp.com",projectId:"npf-course-55",storageBucket:"npf-course-55.firebasestorage.app",messagingSenderId:"338572943445",appId:"1:338572943445:web:aa68a5dc993ff2e4d134dc"};
+let installEvt=null;
+const isStandalone=()=>!!((window.matchMedia&&matchMedia('(display-mode: standalone)').matches)||navigator.standalone);
+const isIOS=()=>/iphone|ipad|ipod/i.test(navigator.userAgent);
 let db=null, auth=null, unsubs=[], subTimer=0, enterSeq=0;
 const dl={save:async({filename,data})=>{ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([data],{type:'text/csv'})); a.download=filename; document.body.append(a); a.click(); a.remove(); }};
 const norm=v=>{ const t=String(v||''), d=t.replace(/\D/g,''); return d.length>=3?d:t.toUpperCase().replace(/[^A-Z0-9]/g,''); };
@@ -246,9 +251,15 @@ async function memberLock(){
   try{ if(u) await db.doc('sessions/'+u.uid).delete(); }catch(e){}
   S.screen='lock'; enter(u);
 }
+function installBanner(){
+  if(isStandalone()) return '';
+  if(installEvt) return '<div class="banner publish"><span>Install the NPF Course 55 app on this phone.</span><button class="btn small" data-act="install">Install</button></div>';
+  if(isIOS()&&S.screen==='lock') return '<div class="banner">On iPhone, open this page in Safari, tap Share, then “Add to Home Screen”.</div>';
+  return '';
+}
 function gateView(){
   const err='<p class="err" id="gate-err" hidden></p>';
-  if(S.screen==='lock') return `<section class="panel"><form class="pad stack gate" id="unlock-form" novalidate><h2>Members only</h2>
+  if(S.screen==='lock') return installBanner()+`<section class="panel"><form class="pad stack gate" id="unlock-form" novalidate><h2>Members only</h2>
     <p class="note">Enter your Force No. to open the records.</p>
     <input class="search" id="unlock-no" autocomplete="off" placeholder="Force No." aria-label="Force No.">${err}
     <div class="actions"><button class="btn" type="submit">Open records</button></div>
@@ -551,7 +562,7 @@ const views={
     const open=S.appeals.filter(a=>a.status!=='closed').sort(byDateDesc('opened'));
     const notes=sortedNotices().slice(0,3), dates=upcoming(), excos=sortedExcos();
     const past=S.appeals.filter(a=>a.status==='closed').sort(byDateDesc('opened'));
-    return banner()+myRecord()+`
+    return installBanner()+banner()+myRecord()+`
     <section class="panel">
       <div class="pad stack"><h3>Account balance</h3><div class="big">${naira(t.balance)}</div>
         <div class="between"><span>Contributed <b class="num in">${naira(t.totalIn)}</b></span><span>Paid out <b class="num out">${naira(t.totalOut)}</b></span></div></div>
@@ -972,6 +983,7 @@ document.addEventListener('click',async e=>{
     case 'exco-edit': excoForm(id); break;
     case 'exco-del': remove(b,()=>db.doc('excos/'+id).delete()); break;
     case 'lock': memberLock(); break;
+    case 'install': if(!installEvt) break; { const ev=installEvt; installEvt=null; try{ ev.prompt(); await ev.userChoice; }catch(x){} main.dataset.screen=''; render(); } break;
     case 'go': show(id); break;
     case 'menu': menuSheet(); break;
     case 'admins': adminsSheet(); break;
@@ -1037,6 +1049,9 @@ window.addEventListener('hashchange',route);
 
 /* ---------- start ---------- */
 function boot(){
+  window.addEventListener('beforeinstallprompt',e=>{ e.preventDefault(); installEvt=e; main.dataset.screen=''; render(); });
+  window.addEventListener('appinstalled',()=>{ installEvt=null; main.dataset.screen=''; render(); });
+  if('serviceWorker' in navigator&&location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(()=>{});
   route(); renderHead();
   if(typeof firebase==='undefined'){ main.dataset.screen='x'; main.innerHTML='<div class="banner">The app could not load. Check your internet connection and open the page again.</div>'; return; }
   firebase.initializeApp(CONFIG); auth=firebase.auth(); db=firebase.firestore();
