@@ -178,7 +178,7 @@ let db=null, auth=null, unsubs=[], subTimer=0, enterSeq=0;
 const dl={save:async({filename,data})=>{ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([data],{type:'text/csv'})); a.download=filename; document.body.append(a); a.click(); a.remove(); }};
 const norm=v=>{ const t=String(v||''), d=t.replace(/\D/g,''); return d.length>=3?d:t.toUpperCase().replace(/[^A-Z0-9]/g,''); };
 const now=()=>new Date().toISOString();
-function clearData(){ S.members=[]; S.rawMembers=[]; S.priv={}; S.contacts={}; S.appeals=[]; S.payouts=[]; S.notices=[]; S.excos=[]; S.requests=[]; S.admins=[]; S.applications=[]; S.claims=[]; }
+function clearData(){ S.rsvp=[]; S.polls=[]; S.tributes={}; S.support=[]; S.changes=[]; S.votes=[]; S.pinSet=new Set(); S.myVotes={}; S.myChange=null; S.myNo=''; S.members=[]; S.rawMembers=[]; S.priv={}; S.contacts={}; S.appeals=[]; S.payouts=[]; S.notices=[]; S.excos=[]; S.requests=[]; S.admins=[]; S.applications=[]; S.claims=[]; }
 /* Public member details and exco-only details are kept apart, so members never receive Force Nos., phones or notes. */
 function merge(){
   S.members=S.rawMembers.map(m=>{ const p=S.priv[m.id]||{}; return {...m,forceNo:p.forceNo||'',dob:p.dob||'',note:p.note||''}; });
@@ -195,11 +195,20 @@ function startSubs(){
   unsubs.push(db.doc('public/members').onSnapshot(s=>{ S.rawMembers=map(s); merge(); got('members'); render(); },dead));
   ['appeals','payouts','notices','excos'].forEach(col);
   unsubs.push(db.collection('claims').onSnapshot(s=>{ S.claims=s.docs.map(x=>({...x.data(),id:x.id})); S.claimsOn=true; got('claims'); render(); },()=>{ S.claims=[]; S.claimsOn=false; got('claims'); render(); }));
+  const soft=(key,fn)=>unsubs.push(db.collection(key).onSnapshot(s=>{ fn(s.docs.map(x=>({...x.data(),id:x.id}))); render(); },()=>{}));
+  soft('rsvp',l=>{ S.rsvp=l; });
+  soft('polls',l=>{ S.polls=l; if(!S.admin) loadMyVotes(); });
+  soft('tributes',l=>{ S.tributes=Object.fromEntries(l.map(t=>[t.id,t])); });
+  if(!S.admin&&S.me) unsubs.push(db.doc('changes/'+S.me).onSnapshot(s=>{ S.myChange=s.exists?s.data():null; render(); },()=>{}));
   unsubs.push(db.doc('meta/course').onSnapshot(s=>{ S.meta=s.exists?s.data():{}; got('meta'); renderHead(); render(); },dead));
   if(S.admin){
     unsubs.push(db.doc('private/members').onSnapshot(s=>{ S.priv=Object.fromEntries(map(s).map(p=>[p.id,p])); merge(); got('private'); render(); },dead));
     unsubs.push(db.collection('requests').onSnapshot(s=>{ S.requests=s.docs.map(x=>({...x.data(),id:x.id})); render(); },()=>{}));
     unsubs.push(db.collection('applications').onSnapshot(s=>{ S.applications=s.docs.map(x=>({...x.data(),id:x.id})); render(); },()=>{}));
+    soft('support',l=>{ S.support=l; });
+    soft('changes',l=>{ S.changes=l; });
+    soft('votes',l=>{ S.votes=l; });
+    soft('pinflags',l=>{ S.pinSet=new Set(l.map(x=>x.id)); });
     unsubs.push(db.collection('admins').onSnapshot(s=>{ S.admins=s.docs.map(x=>({...x.data(),id:x.id})); },()=>{}));
   }
 }
@@ -219,16 +228,34 @@ function authMsg(x){
     default: return 'Could not connect. Check your internet and try again.';
   }
 }
+async function pinHash(no,pin){
+  if(!(window.crypto&&crypto.subtle)) throw {userMessage:'This browser cannot set a PIN. Open the app in Chrome or Safari.'};
+  const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('npf55|'+no+'|'+pin));
+  return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+const exName=uid=>{ const u=auth&&auth.currentUser||{}; uid=uid||u.uid; const a=S.admins.find(x=>x.id===uid); return (a&&a.name)||(uid===u.uid?(u.displayName||u.email):'')||'An exco'; };
+/* Every exco change is written to an activity log that nobody can edit or delete. */
+function logIt(text){
+  if(!S.admin||!db) return; const u=auth.currentUser; if(!u) return;
+  db.collection('log').doc().set({at:now(),by:u.uid,name:exName(u.uid),text:String(text).slice(0,490)}).catch(()=>{});
+}
+const approvedPayouts=()=>S.payouts.filter(p=>p.status!=='pending');
+const pendingPayouts=()=>S.payouts.filter(p=>p.status==='pending');
 /* Decides what a signed-in person sees: a member (Force No.), an exco, the first-exco setup, or a waiting request. */
 async function enter(u){
   const my=++enterSeq; stopSubs(); S.admin=false; S.me=''; clearData();
   try{
-    if(!u){ show(['login','signup','register','applied'].includes(S.screen)?S.screen:'lock'); return; }
+    if(!u){ show(['login','signup','register','applied','pin','newpin'].includes(S.screen)?S.screen:'lock'); return; }
     if(u.isAnonymous){
       const s=await db.doc('sessions/'+u.uid).get(); if(my!==enterSeq) return;
       const r=s.exists&&s.data().no?await db.doc('roster/'+s.data().no).get():null; if(my!==enterSeq) return;
-      if(!r||!r.exists){ show(['login','signup','register','applied'].includes(S.screen)?S.screen:'lock'); return; }
-      S.me=r.data().mid||''; S.screen='app'; S.appeal=null; history.replaceState(null,'','#home'); renderHead(); route(); startSubs(); return;
+      if(!r||!r.exists){ show(['login','signup','register','applied','pin','newpin'].includes(S.screen)?S.screen:'lock'); return; }
+      const no=s.data().no; S.pendingNo=no;
+      const pf=await db.doc('pinflags/'+no).get(); if(my!==enterSeq) return;
+      if(!pf.exists){ show('newpin'); return; }
+      try{ await db.doc('meta/course').get(); }catch(x){ if(x&&x.code==='permission-denied'){ if(my===enterSeq) show('pin'); return; } throw x; }
+      if(my!==enterSeq) return;
+      S.myNo=no; S.me=r.data().mid||''; S.screen='app'; S.appeal=null; history.replaceState(null,'','#home'); renderHead(); route(); startSubs(); return;
     }
     const a=await db.doc('admins/'+u.uid).get(); if(my!==enterSeq) return;
     if(a.exists){ S.admin=true; S.screen='app'; S.appeal=null; history.replaceState(null,'','#home'); renderHead(); route(); startSubs(); return; }
@@ -243,7 +270,25 @@ async function tryUnlock(no){
   if(!auth.currentUser) await auth.signInAnonymously();
   const r=await db.doc('roster/'+n).get();
   if(!r.exists) throw {userMessage:'That Force No. is not on the register. Check it, or ask an exco.'};
-  await db.doc('sessions/'+auth.currentUser.uid).set({no:n});
+  const pf=await db.doc('pinflags/'+n).get();
+  S.pendingNo=n; show(pf.exists?'pin':'newpin');
+}
+async function pinSignIn(pin){
+  const n=S.pendingNo; if(!/^\d{4,6}$/.test(pin)) throw {userMessage:'Enter your PIN (4 to 6 digits).'};
+  if(!auth.currentUser) await auth.signInAnonymously();
+  const h=await pinHash(n,pin);
+  try{ await db.doc('sessions/'+auth.currentUser.uid).set({no:n,h}); }
+  catch(x){ if(x&&x.code==='permission-denied') throw {userMessage:'Wrong PIN. Try again, or ask an exco to reset your PIN.'}; throw x; }
+  await enter(auth.currentUser);
+}
+async function pinCreate(p1,p2){
+  if(!/^\d{4,6}$/.test(p1)) throw {userMessage:'Choose a PIN of 4 to 6 digits.'};
+  if(p1!==p2) throw {userMessage:'The two PINs do not match. Type them again.'};
+  if(!auth.currentUser) await auth.signInAnonymously();
+  const n=S.pendingNo, h=await pinHash(n,p1), bt=db.batch();
+  bt.set(db.doc('pins/'+n),{h}); bt.set(db.doc('pinflags/'+n),{at:now()}); bt.set(db.doc('sessions/'+auth.currentUser.uid),{no:n,h});
+  try{ await bt.commit(); }
+  catch(x){ if(x&&x.code==='permission-denied'){ show('pin'); throw {userMessage:'A PIN already exists for this Force No. Enter it, or ask an exco to reset it.'}; } throw x; }
   await enter(auth.currentUser);
 }
 async function memberLock(){
@@ -259,8 +304,19 @@ function installBanner(){
 }
 function gateView(){
   const err='<p class="err" id="gate-err" hidden></p>';
+  const pinInput=(id,ph,ac)=>`<input class="search" id="${id}" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="${ac}" placeholder="${ph}" aria-label="${ph}">`;
+  if(S.screen==='pin') return `<section class="panel"><form class="pad stack gate" id="pin-form" novalidate><h2>Enter your PIN</h2>
+    <p class="note">Force No. ${esc(S.pendingNo)}</p>${pinInput('pin-1','PIN','current-password')}${err}
+    <div class="actions"><button class="btn" type="submit">Open records</button></div>
+    <p class="note">Forgot your PIN? Ask an exco to reset it, then sign in again to choose a new one.</p></form></section>
+    <button class="link" data-act="pin-back" style="align-self:center">Use a different Force No.</button>`;
+  if(S.screen==='newpin') return `<section class="panel"><form class="pad stack gate" id="newpin-form" novalidate><h2>Create your PIN</h2>
+    <p class="note">Force No. ${esc(S.pendingNo)}. Choose a PIN of 4 to 6 digits. You will enter it with your Force No. each time you sign in. Do not share it with anyone.</p>
+    ${pinInput('pin-1','New PIN','new-password')}${pinInput('pin-2','Type the PIN again','new-password')}${err}
+    <div class="actions"><button class="btn" type="submit">Save PIN and open records</button></div></form></section>
+    <button class="link" data-act="pin-back" style="align-self:center">Use a different Force No.</button>`;
   if(S.screen==='lock') return installBanner()+`<section class="panel"><form class="pad stack gate" id="unlock-form" novalidate><h2>Members only</h2>
-    <p class="note">Enter your Force No. to open the records.</p>
+    <p class="note">Enter your Force No. You will then be asked for your PIN.</p>
     <input class="search" id="unlock-no" autocomplete="off" placeholder="Force No." aria-label="Force No.">${err}
     <div class="actions"><button class="btn" type="submit">Open records</button></div>
     <p class="note">Can’t get in? Ask an exco to check your Force No. on the register.</p></form></section>
@@ -325,6 +381,7 @@ async function approveApps(list){
     await put(bt);
   }
   const done=new Set(list.map(a=>a.id)); S.applications=S.applications.filter(a=>!done.has(a.id));
+  if(list.length) logIt('Approved '+list.length+(list.length===1?' new member: '+list[0].name:' new members'));
 }
 function appsSheet(){
   const apps=[...S.applications].sort((a,b)=>String(a.at||'').localeCompare(String(b.at||''))), ok=apps.filter(a=>!appDup(a)).length;
@@ -337,12 +394,198 @@ function appsSheet(){
         <span class="actions" style="margin-top:6px">${dup?'':`<button class="btn small" type="button" data-act="app-ok" data-id="${esc(a.id)}">Approve</button>`}<button class="btn small ghost" type="button" data-act="app-no" data-id="${esc(a.id)}">Decline</button></span></span></div>`; }).join(''):empty('No registrations waiting','New members tap Register on the first screen. Their details show here.')}</div>
     <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
 }
+function logSheet(){
+  openSheet(`<h2>Activity log</h2><p class="note">Every change made by an exco, newest first. Nobody can edit or delete these entries.</p>
+    <div class="panel" id="log-list"><div class="empty">Loading…</div></div>
+    <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+  db.collection('log').orderBy('at','desc').limit(300).get().then(s=>{
+    const box=$('#log-list'); if(!box) return; const l=s.docs.map(x=>x.data());
+    box.innerHTML=l.length?l.map(x=>`<div class="row"><span class="row-main"><b>${esc(x.text)}</b><small>${esc(x.name)} · ${ftime(x.at)}</small></span></div>`).join(''):empty('Nothing yet','Changes made by excos will be listed here.');
+  }).catch(()=>{ const box=$('#log-list'); if(box) box.innerHTML=empty('Not available yet','The new access rules have not been published in Firebase.'); });
+}
+function monthOptions(){ const out=[], d=new Date(); d.setDate(1); for(let i=0;i<12;i++){ const k=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); out.push([k,d.toLocaleDateString('en-GB',{month:'long',year:'numeric'})]); d.setMonth(d.getMonth()-1); } return out; }
+function summaryText(k){
+  const label=(monthOptions().find(x=>x[0]===k)||[k,k])[1], inM=d=>String(d||'').startsWith(k);
+  let inN=0,inAmt=0; S.appeals.forEach(a=>Object.values(a.paid||{}).forEach(p=>{ if(inM(p.d)){ inN++; inAmt+=Number(p.a)||0; } }));
+  const outs=approvedPayouts().filter(p=>inM(p.date)), outAmt=outs.reduce((t,p)=>t+(Number(p.amount)||0),0);
+  const opened=S.appeals.filter(a=>inM(a.opened)), closed=S.appeals.filter(a=>inM(a.closedAt)), t=totals();
+  const L=['*'+(S.meta.name||'NPF Course 55')+': summary for '+label+'*','',
+    'Money in: '+naira(inAmt)+' ('+inN+(inN===1?' payment':' payments')+')',
+    'Money out: '+naira(outAmt)+' ('+outs.length+(outs.length===1?' payout':' payouts')+')',
+    'Balance in hand today: '+naira(t.balance)];
+  if(outs.length) L.push('','Payouts:',...outs.map(p=>'- '+naira(p.amount)+' to '+p.recipient+(p.purpose?' ('+p.purpose+')':'')));
+  if(opened.length) L.push('','Appeals opened:',...opened.map(a=>'- '+a.title));
+  if(closed.length) L.push('','Appeals closed:',...closed.map(a=>'- '+a.title+': '+naira(stats(a).raised)+' raised'));
+  L.push('','Members on the register: '+S.members.length);
+  return L.join('\n');
+}
+function summarySheet(){
+  const k=monthOptions()[0][0];
+  openSheet(`<h2>Monthly summary</h2><p class="note">Pick a month, then copy the message into the WhatsApp group.</p>
+    <label>Month<select id="sum-month">${monthOptions().map(([v,l])=>opt(v,k,l)).join('')}</select></label>
+    <label>Message<textarea id="r-text" readonly style="min-height:260px">${esc(summaryText(k))}</textarea></label>
+    <div class="actions"><button class="btn" type="button" data-act="copy-area">Copy message</button><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+}
+function changesSheet(){
+  const list=S.changes.filter(c=>memberById(c.id));
+  openSheet(`<h2>Detail updates</h2><p class="note">Members asking to correct their details. Approve only what you know to be right.</p>
+    <div class="panel">${list.length?list.map(c=>{ const m=memberById(c.id), ph=(S.contacts[c.id]||{}).phone||'', diff=(l,a,b)=>a!==b?`<small>${l}: ${esc(a||'none')} → <b>${esc(b||'none')}</b></small>`:'';
+      return `<div class="row" style="align-items:flex-start"><span class="row-main"><b>${esc(m.name)}</b>${diff('Rank',m.rank,c.rank)}${diff('Command',m.command,c.command)}${c.phone?diff('Phone',ph,c.phone):''}
+        <span class="actions" style="margin-top:6px"><button class="btn small" type="button" data-act="change-ok" data-id="${esc(c.id)}">Approve</button><button class="btn small ghost" type="button" data-act="change-no" data-id="${esc(c.id)}">Decline</button></span></span></div>`; }).join(''):empty('Nothing waiting','When a member updates their rank, command or phone, it shows here.')}</div>
+    <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+}
+function myDetailsForm(){
+  const m=memberById(S.me)||{}, c=S.myChange||{};
+  openSheet(`<h2>Update my details</h2><p class="note">An exco will check and approve the change before it shows.</p>
+    <label>Rank<input id="d-rank" name="rank" list="ranks2" value="${esc(c.rank??m.rank)}"><datalist id="ranks2">${RANKS.map(r=>`<option value="${r}">`).join('')}</datalist></label>
+    <label>Command or formation<input id="d-command" name="command" value="${esc(c.command??m.command)}"></label>
+    <label>New phone number (leave empty to keep the one the excos have)<input id="d-phone" name="phone" type="tel" value="${esc(c.phone||'')}"></label>
+    ${sheetButtons('Send to excos')}`,
+  async f=>{
+    const body={rank:f.rank.trim().slice(0,45),command:f.command.trim().slice(0,110),phone:f.phone.trim().slice(0,35),at:now()};
+    if(body.rank===(m.rank||'')&&body.command===(m.command||'')&&!body.phone) throw {userMessage:'Nothing has changed.'};
+    await db.doc('changes/'+S.me).set(body);
+  });
+}
+function supportForm(){
+  openSheet(`<h2>Ask for support</h2><p class="note">Only the excos can see this. Tell them what has happened and how to reach you.</p>
+    <label>What is it about?<select id="s-kind" name="kind">${REASONS.map(r=>opt(r,REASONS[0])).join('')}</select></label>
+    <label>Message<textarea id="s-msg" name="message" style="min-height:140px" placeholder="e.g. My mother passed away on Monday. Burial is on 20 December in Enugu."></textarea></label>
+    ${sheetButtons('Send to excos')}`,
+  async f=>{
+    const message=need(f.message,'Write a short message for the excos.').slice(0,1400);
+    await db.collection('support').doc().set({mid:S.me,kind:f.kind,message,at:now()});
+    setTimeout(()=>openSheet(`<h2>Request sent</h2><p class="note">The excos have received your message and will contact you. We are with you.</p><div class="actions"><button class="btn" type="button" data-act="sheet-close">Close</button></div>`),0);
+  });
+}
+function supportSheet(){
+  const list=[...S.support].sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')));
+  openSheet(`<h2>Support requests</h2><p class="note">Private messages from members. Only excos can see them.</p>
+    <div class="panel">${list.length?list.map(r=>{ const m=memberById(r.mid)||{};
+      return `<div class="row" style="align-items:flex-start"><span class="row-main"><b>${esc([m.rank,m.name].filter(Boolean).join(' ')||'A member')}</b><small>${esc(r.kind)} · ${ftime(r.at)}</small><p class="notice-body">${esc(r.message)}</p>
+        <span class="actions" style="margin-top:6px"><button class="btn small" type="button" data-act="support-appeal" data-id="${esc(r.id)}">Open an appeal</button><button class="btn small ghost" type="button" data-act="support-done" data-id="${esc(r.id)}">Mark as handled</button></span></span></div>`; }).join(''):empty('No requests','When a member taps Ask for support, their message shows here.')}</div>
+    <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+}
+function pinChangeForm(){
+  openSheet(`<h2>Change my PIN</h2>
+    <label>Current PIN<input id="c-old" name="old" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password"></label>
+    <label>New PIN (4 to 6 digits)<input id="c-new" name="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"></label>
+    <label>Type the new PIN again<input id="c-new2" name="pin2" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"></label>
+    ${sheetButtons('Change PIN')}`,
+  async f=>{
+    const no=S.myNo, uid=auth.currentUser.uid;
+    if(!/^\d{4,6}$/.test(f.pin)) throw {userMessage:'Choose a new PIN of 4 to 6 digits.'};
+    if(f.pin!==f.pin2) throw {userMessage:'The two new PINs do not match.'};
+    const s=await db.doc('sessions/'+uid).get();
+    if(!s.exists||s.data().h!==await pinHash(no,f.old)) throw {userMessage:'Your current PIN is not correct.'};
+    const h=await pinHash(no,f.pin), bt=db.batch();
+    bt.update(db.doc('pins/'+no),{h}); bt.set(db.doc('sessions/'+uid),{no,h});
+    await bt.commit();
+    setTimeout(()=>openSheet(`<h2>PIN changed</h2><p class="note">Use your new PIN next time you sign in.</p><div class="actions"><button class="btn" type="button" data-act="sheet-close">Close</button></div>`),0);
+  });
+}
+function rsvpBlock(n){
+  if(n.type!=='Meeting or event') return '';
+  const rs=S.rsvp.filter(r=>r.notice===n.id), yes=rs.filter(r=>r.going).length, no=rs.length-yes;
+  const mine=(rs.find(r=>r.mid===S.me)||{}).going, open=!n.eventDate||n.eventDate>=today();
+  const count=`<small>${yes} attending · ${no} can’t attend${S.admin&&rs.length?` · <button class="link" data-act="rsvp-list" data-id="${esc(n.id)}">See names</button>`:''}</small>`;
+  const btns=!S.admin&&S.me&&open?`<span class="chips"><button class="chip" data-act="rsvp" data-id="${esc(n.id)}|1" aria-pressed="${mine===true}">I will attend</button><button class="chip" data-act="rsvp" data-id="${esc(n.id)}|0" aria-pressed="${mine===false}">Can’t attend</button></span>`:'';
+  return count+btns;
+}
+function rsvpSheet(nid){
+  const n=S.notices.find(x=>x.id===nid)||{}, rs=S.rsvp.filter(r=>r.notice===nid), nm=r=>{ const m=memberById(r.mid)||{}; return [m.rank,m.name].filter(Boolean).join(' ')||'A member'; };
+  const part=(t,l)=>`<h3>${t} (${l.length})</h3><div class="panel">${l.length?l.map(r=>`<div class="row"><span class="row-main"><b>${esc(nm(r))}</b></span></div>`).join(''):empty('Nobody yet','')}</div>`;
+  openSheet(`<h2>${esc(n.title||'Meeting')}</h2>${part('Attending',rs.filter(r=>r.going))}${part('Can’t attend',rs.filter(r=>!r.going))}
+    <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+}
+function loadMyVotes(){
+  if(S.admin||!S.me) return;
+  S.polls.filter(p=>p.open&&!(p.id in S.myVotes)).forEach(p=>{ S.myVotes[p.id]='loading';
+    db.doc('votes/'+p.id+'_'+S.me).get().then(s=>{ S.myVotes[p.id]=s.exists?s.data().choice:-1; render(); }).catch(()=>{ S.myVotes[p.id]=-1; render(); }); });
+}
+const pollBars=(opts,counts,total)=>opts.map((o,i)=>{ const n=counts[i]||0, pc=total?Math.round(n/total*100):0;
+  return `<div class="stack" style="gap:4px"><div class="between" style="color:inherit"><span>${esc(o)}</span><span class="num">${n} · ${pc}%</span></div><div class="bar"><i style="width:${pc}%"></i></div></div>`; }).join('');
+function pollCard(p){
+  const opts=p.options||[];
+  let body='';
+  if(p.open&&S.admin){ const vs=S.votes.filter(v=>v.poll===p.id), counts=opts.map((_,i)=>vs.filter(v=>v.choice===i).length);
+    body=pollBars(opts,counts,vs.length)+`<p class="note">${vs.length} ${vs.length===1?'vote':'votes'} so far. Members see the results when you close the poll.</p>
+      <div class="actions"><button class="btn small" data-act="poll-close" data-id="${esc(p.id)}">Close poll</button><button class="btn small danger" data-act="poll-del" data-id="${esc(p.id)}">Delete</button></div>`; }
+  else if(p.open){ const mine=S.myVotes[p.id];
+    body=mine==='loading'||mine===undefined?'<p class="note">Loading…</p>':mine>=0?`<p class="note">You voted: <b>${esc(opts[mine]||'')}</b>. Results show when the poll closes.</p>`
+      :`<div class="stack" style="gap:8px">${opts.map((o,i)=>`<button class="btn ghost" style="text-align:left" data-act="vote" data-id="${esc(p.id)}|${i}">${esc(o)}</button>`).join('')}</div><p class="note">You can vote once.</p>`; }
+  else body=pollBars(opts,p.results||[],p.total||0)+`<p class="note">Closed · ${p.total||0} ${p.total===1?'vote':'votes'}</p>${S.admin?`<div class="actions"><button class="btn small danger" data-act="poll-del" data-id="${esc(p.id)}">Delete</button></div>`:''}`;
+  return `<div class="row" style="align-items:stretch"><span class="row-main" style="gap:10px"><span class="between" style="color:inherit"><b>${esc(p.question)}</b><span class="pill ${p.open?'open':'closed'}">${p.open?'Open':'Closed'}</span></span>${body}</span></div>`;
+}
+function pollsSection(){
+  const open=S.polls.filter(p=>p.open).sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')));
+  const closed=S.polls.filter(p=>!p.open).sort((a,b)=>String(b.closedAt||'').localeCompare(String(a.closedAt||''))).slice(0,3);
+  if(!open.length&&!closed.length&&!S.admin) return '';
+  return `<section class="stack"><div class="head"><h2>Polls</h2>${addBtn('poll-new','New poll')}</div>
+    <div class="panel">${open.length||closed.length?[...open,...closed].map(pollCard).join(''):empty('No polls yet','Ask the members a question, such as the date for the next meeting. Each member votes once.')}</div></section>`;
+}
+function pollForm(){
+  openSheet(`<h2>New poll</h2>
+    <label>Question<input id="pl-q" name="question" placeholder="e.g. Which date suits you for the end-of-year meeting?"></label>
+    <label>Choices, one per line (2 to 6)<textarea id="pl-o" name="options" style="min-height:140px" placeholder="Saturday 13 December&#10;Saturday 20 December&#10;Sunday 21 December"></textarea></label>
+    <p class="note">Excos see the votes as they come in. Members see the results when you close the poll.</p>
+    ${sheetButtons('Start poll')}`,
+  async f=>{
+    const question=need(f.question,'Write the question.').slice(0,200);
+    const options=[...new Set(String(f.options||'').split('\n').map(s=>s.trim()).filter(Boolean))].slice(0,6).map(s=>s.slice(0,80));
+    if(options.length<2) throw {userMessage:'Give at least two choices, one per line.'};
+    await db.collection('polls').doc().set({question,options,open:true,at:now(),by:auth.currentUser.uid});
+    logIt('Started poll: '+question);
+  });
+}
+function tributeForm(mid){
+  const m=memberById(mid)||{}, t=S.tributes[mid]||{};
+  openSheet(`<h2>Tribute to ${esc(m.name)}</h2>
+    <label>Tribute<textarea id="t-text" name="text" style="min-height:160px" placeholder="A few words about our departed course mate.">${esc(t.text||'')}</textarea></label>
+    <label>Photo${t.hasImg?' (choose one only to replace the current photo)':' (optional)'}<input id="t-img" name="img" type="file" accept="image/*"></label>
+    ${t.hasImg?'<label class="check"><input id="t-noimg" name="noimg" type="checkbox">Remove the current photo</label>':''}
+    ${sheetButtons('Save tribute',t.text||t.hasImg?'tribute-del':'',mid)}`,
+  async f=>{
+    const text=need(f.text,'Write a few words for the tribute.').slice(0,3000), file=$('#t-img').files[0], bt=db.batch();
+    let hasImg=!!t.hasImg;
+    if(file){ let img=''; try{ img=await shrinkImage(file); }catch(e){ throw {userMessage:'That picture could not be read. Choose another photo.'}; } bt.set(db.doc('tributeimg/'+mid),{img}); hasImg=true; }
+    else if(f.noimg==='on'){ bt.delete(db.doc('tributeimg/'+mid)); hasImg=false; }
+    bt.set(db.doc('tributes/'+mid),{text,hasImg,at:now()});
+    await bt.commit(); logIt('Saved tribute to '+m.name);
+  });
+}
+async function loadTribImg(mid){
+  let src=''; try{ const d=await db.doc('tributeimg/'+mid).get(); src=d.exists?String(d.data().img||''):''; }catch(e){}
+  const box=$('#trib-img'); if(!box||!src.startsWith('data:image/jpeg;base64,')) return;
+  const im=document.createElement('img'); im.alt='Photo of '+((memberById(mid)||{}).name||''); im.style.cssText='width:100%;max-width:100%;border-radius:12px;border:1px solid var(--line)'; im.src=src; box.textContent=''; box.append(im);
+}
+function memberExtras(m){
+  let h='';
+  if(m.status==='deceased'){ const t=S.tributes[m.id];
+    if(t&&t.text) h+=`<h3>In loving memory</h3>${t.hasImg?'<div id="trib-img" class="note">Loading photo…</div>':''}<p class="notice-body">${esc(t.text)}</p>`;
+    if(S.admin) h+=`<div class="actions"><button class="btn small ghost" type="button" data-act="tribute" data-id="${esc(m.id)}">${t?'Edit tribute':'Add a tribute'}</button></div>`; }
+  else if(S.admin&&norm(m.forceNo).length>=3){ const set=S.pinSet.has(norm(m.forceNo));
+    h+=`<div class="between"><span class="note">PIN: ${set?'set':'not set yet'}</span>${set?`<button class="btn small ghost" type="button" data-act="pin-reset" data-id="${esc(m.id)}">Reset PIN</button>`:''}</div>`; }
+  return h;
+}
+function rememberCard(){
+  return upcoming().filter(x=>x.today&&x.m.status==='deceased').map(x=>{ const t=S.tributes[x.m.id];
+    return `<section class="panel"><div class="pad stack"><h3>Remembering today</h3><h2>${esc([x.m.rank,x.m.name].filter(Boolean).join(' '))}</h2><p class="note">${esc(x.text)}</p>
+      ${t&&t.text?`<p class="notice-body">${esc(t.text.length>240?t.text.slice(0,240)+'…':t.text)}</p>`:''}
+      <div class="actions"><button class="btn small ghost" data-act="member" data-id="${esc(x.m.id)}">${t?'Read the tribute':'View'}</button></div></div></section>`; }).join('');
+}
 function menuSheet(){
   const u=auth.currentUser||{};
   openSheet(`<h2>Exco menu</h2><p class="note">Signed in as ${esc(u.email)}</p>
     <div class="stack"><button class="btn ghost" type="button" data-act="course-edit">Course name</button>
     <button class="btn ghost" type="button" data-act="apps">Member registrations${S.applications.length?' ('+S.applications.length+' waiting)':''}</button>
     <button class="btn ghost" type="button" data-act="admins">Manage excos${S.requests.length?' ('+S.requests.length+' waiting)':''}</button>
+    <button class="btn ghost" type="button" data-act="payouts-pending">Payouts awaiting approval${pendingPayouts().length?' ('+pendingPayouts().length+')':''}</button>
+    <button class="btn ghost" type="button" data-act="support-list">Support requests${S.support.length?' ('+S.support.length+')':''}</button>
+    <button class="btn ghost" type="button" data-act="changes">Detail updates${S.changes.length?' ('+S.changes.length+')':''}</button>
+    <button class="btn ghost" type="button" data-act="poll-new">New poll</button>
+    <button class="btn ghost" type="button" data-act="summary">Monthly summary</button>
+    <button class="btn ghost" type="button" data-act="log">Activity log</button>
     <button class="btn ghost" type="button" data-act="backup">Download records</button>
     <button class="btn danger" type="button" data-act="signout">Sign out</button></div>
     <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
@@ -373,7 +616,7 @@ function stats(a){
 function totals(){
   const st=S.appeals.map(stats);
   const totalIn=st.reduce((t,s)=>t+s.raised,0);
-  const totalOut=S.payouts.reduce((t,p)=>t+(Number(p.amount)||0),0);
+  const totalOut=approvedPayouts().reduce((t,p)=>t+(Number(p.amount)||0),0);
   const rated=st.filter(s=>s.expected>0);
   const rate=rated.length?Math.round(rated.reduce((t,s)=>t+s.rate,0)/rated.length):null;
   const withTarget=st.filter(s=>s.target>0);
@@ -464,6 +707,7 @@ async function confirmClaims(list){
     await put(bt);
   }
   const done=new Set(list.map(c=>c.id)); S.claims=S.claims.filter(c=>!done.has(c.id));
+  if(list.length) logIt('Confirmed '+list.length+(list.length===1?' payment claim':' payment claims'));
 }
 function claimsSheet(aid){
   S.claimsFor=aid||'';
@@ -482,7 +726,9 @@ function myRecord(){
   const owing=mine.filter(x=>!x.p&&x.a.status!=='closed'&&!sameName(x.a.beneficiary,m.name)).map(x=>x.a);
   return `<section class="panel"><div class="pad stack"><h3>My record</h3>
     <div class="between" style="color:inherit"><h2>${esc([m.rank,m.name].filter(Boolean).join(' '))}</h2><button class="link" data-act="member" data-id="${esc(m.id)}">My payments</button></div>
-    <p class="note">You have contributed ${naira(total)} in ${n} of ${S.appeals.length} appeals.</p></div>
+    <p class="note">You have contributed ${naira(total)} in ${n} of ${S.appeals.length} appeals.</p>
+    ${S.myChange?'<p class="note">Your detail update is waiting for an exco to approve it.</p>':''}
+    <div class="actions"><button class="btn small ghost" data-act="my-details">Update my details</button><button class="btn small ghost" data-act="support-new">Ask for support</button><button class="btn small ghost" data-act="pin-change">Change PIN</button></div></div>
     ${owing.length?owing.map(a=>`<button class="row" data-act="appeal" data-id="${esc(a.id)}"><span class="row-main"><b>${esc(a.title)}</b><small>${[Number(a.perMember)?'Suggested '+naira(a.perMember):'',a.deadline?'Closes '+fdate(a.deadline):''].filter(Boolean).join(' · ')}</small></span>${waiting(a.id,m.id)?'<span class="pill type">Awaiting confirmation</span>':'<span class="pill unpaid">Not paid</span>'}</button>`).join(''):'<div class="row"><span class="row-main"><small>You are up to date on every open appeal.</small></span><span class="pill paid">Up to date</span></div>'}
   </section>`;
 }
@@ -509,7 +755,7 @@ function backupFile(kind){
   const t=totals();
   return csv([['Date','Type','Description','In','Out'],
     ...[...as.map(a=>[a.opened,'Contributions',a.title+(a.beneficiary?' (for '+a.beneficiary+')':''),stats(a).raised,'']),
-        ...S.payouts.map(p=>[p.date,'Payout','Paid to '+p.recipient+(p.purpose?' - '+p.purpose:''),'',Number(p.amount)||0])].sort((a,b)=>String(a[0]||'').localeCompare(String(b[0]||''))),
+        ...approvedPayouts().map(p=>[p.date,'Payout','Paid to '+p.recipient+(p.purpose?' - '+p.purpose:''),'',Number(p.amount)||0])].sort((a,b)=>String(a[0]||'').localeCompare(String(b[0]||''))),
     ['','','Totals',t.totalIn,t.totalOut],['','','Balance in hand',t.balance,'']]);
 }
 const byName=(a,b)=>String(a.name||'').localeCompare(String(b.name||''));
@@ -522,8 +768,11 @@ function banner(){
   if(S.got.size<S.need) return '<div class="banner">Loading records…</div>';
   if(!S.admin) return '<div class="banner publish"><span>You are signed in with your Force No.</span><button class="link" data-act="lock">Lock</button></div>';
   const missing=S.members.filter(m=>m.status!=='deceased'&&norm(m.forceNo).length<3).length;
-  const pc=pendingClaims().length;
-  return (pc?`<div class="banner publish"><span>${pc===1?'1 payment claim is':pc+' payment claims are'} waiting to be confirmed.</span><button class="btn small" data-act="claims">Review</button></div>`:'')
+  const pc=pendingClaims().length, pp=pendingPayouts().filter(p=>p.by!==auth.currentUser.uid).length, ch=S.changes.filter(c=>memberById(c.id)).length, sp=S.support.length;
+  return (sp?`<div class="banner publish"><span>${sp===1?'1 member has':sp+' members have'} asked for support.</span><button class="btn small" data-act="support-list">Read</button></div>`:'')
+    +(pp?`<div class="banner publish"><span>${pp===1?'1 payout needs':pp+' payouts need'} your approval.</span><button class="btn small" data-act="payouts-pending">Review</button></div>`:'')
+    +(ch?`<div class="banner publish"><span>${ch===1?'1 member has':ch+' members have'} updated their details.</span><button class="btn small" data-act="changes">Review</button></div>`:'')
+    +(pc?`<div class="banner publish"><span>${pc===1?'1 payment claim is':pc+' payment claims are'} waiting to be confirmed.</span><button class="btn small" data-act="claims">Review</button></div>`:'')
     +(S.applications.length?`<div class="banner publish"><span>${S.applications.length===1?'1 new member is':S.applications.length+' new members are'} waiting for approval.</span><button class="btn small" data-act="apps">Review</button></div>`:'')
     +(S.requests.length?`<div class="banner publish"><span>${S.requests.length===1?'1 person is':S.requests.length+' people are'} asking to become an exco.</span><button class="btn small" data-act="admins">Review</button></div>`:'')
     +(missing?`<div class="banner">${missing===1?'1 living member has':missing+' living members have'} no Force No. and cannot sign in.</div>`:'');
@@ -550,6 +799,7 @@ function noticeItem(n){
     <b>${esc(n.title)}</b>
     ${n.eventDate?`<small>Date: ${fdate(n.eventDate)}${n.venue?' · '+esc(n.venue):''}</small>`:(n.venue?`<small>${esc(n.venue)}</small>`:'')}
     ${n.body?`<p class="notice-body">${esc(n.body)}</p>`:''}
+    ${rsvpBlock(n)}
     ${S.admin?`<span class="actions"><button class="link" data-act="notice-edit" data-id="${esc(n.id)}">Edit</button></span>`:''}
   </span></div>`;
 }
@@ -562,7 +812,7 @@ const views={
     const open=S.appeals.filter(a=>a.status!=='closed').sort(byDateDesc('opened'));
     const notes=sortedNotices().slice(0,3), dates=upcoming(), excos=sortedExcos();
     const past=S.appeals.filter(a=>a.status==='closed').sort(byDateDesc('opened'));
-    return installBanner()+banner()+myRecord()+`
+    return installBanner()+banner()+myRecord()+rememberCard()+`
     <section class="panel">
       <div class="pad stack"><h3>Account balance</h3><div class="big">${naira(t.balance)}</div>
         <div class="between"><span>Contributed <b class="num in">${naira(t.totalIn)}</b></span><span>Paid out <b class="num out">${naira(t.totalOut)}</b></span></div></div>
@@ -573,7 +823,8 @@ const views={
     <section class="stack"><div class="head"><h2>Previous contributions</h2>${past.length>5?'<a class="link" href="#contributions" style="text-decoration:none">All '+past.length+'</a>':''}</div>
       <div class="panel">${past.length?past.slice(0,5).map(appealCard).join(''):empty('None yet','When an appeal is closed it is kept here, with who it was for and how much was raised.')}</div></section>
     <section class="stack"><div class="head"><h2>Birthdays and remembrance</h2></div>
-      <div class="panel">${dates.length?dates.map(x=>`<div class="row"><span class="row-main"><b>${esc([x.m.rank,x.m.name].filter(Boolean).join(' '))}</b><small>${x.text}</small></span><span class="pill ${x.cls}">${x.today?'Today':x.d.toLocaleDateString('en-GB',{day:'numeric',month:'short'})}</span></div>`).join(''):empty('Nothing in the next 30 days',S.admin?'Add dates of birth in the register and birthdays will show here.':'Birthdays and remembrance days show here as they come up.')}</div></section>
+      <div class="panel">${dates.length?dates.map(x=>`<button class="row" data-act="member" data-id="${esc(x.m.id)}"><span class="row-main"><b>${esc([x.m.rank,x.m.name].filter(Boolean).join(' '))}</b><small>${x.text}</small></span><span class="pill ${x.cls}">${x.today?'Today':x.d.toLocaleDateString('en-GB',{day:'numeric',month:'short'})}</span></button>`).join(''):empty('Nothing in the next 30 days',S.admin?'Add dates of birth in the register and birthdays will show here.':'Birthdays and remembrance days show here as they come up.')}</div></section>
+    ${pollsSection()}
     <section class="stack"><div class="head"><h2>Latest notices</h2><a class="link" href="#notices" style="text-decoration:none">All notices</a></div>
       <div class="panel">${notes.length?notes.map(noticeItem).join(''):empty('No notices yet','Meetings, promotions, greetings and contribution calls are posted here.')}</div></section>
     <section class="stack"><div class="head"><h2>Excos</h2>${addBtn('exco-new','Add exco')}</div>
@@ -630,7 +881,7 @@ const views={
   account:{page(){
     const t=totals();
     const lines=[...S.appeals.map(a=>({date:a.opened,label:'Contributions: '+a.title,sub:stats(a).count+' members paid',amt:stats(a).raised})).filter(l=>l.amt>0),
-      ...S.payouts.map(p=>({date:p.date,label:'Paid to '+p.recipient,sub:p.purpose,amt:-(Number(p.amount)||0),id:p.id}))].sort(byDateDesc('date'));
+      ...S.payouts.map(p=>({date:p.date,label:'Paid to '+p.recipient,sub:[p.purpose,p.status==='pending'?'Awaiting a second exco, not counted yet':''].filter(Boolean).join(' \u00B7 '),amt:-(Number(p.amount)||0),id:p.id}))].sort(byDateDesc('date'));
     return banner()+`<div class="head"><h2>Account</h2>${S.admin?'<span class="actions"><button class="btn small ghost" data-act="backup">Download records</button><button class="btn small" data-act="payout-new">Record payout</button></span>':''}</div>
     <section class="panel"><div class="pad stack"><h3>Balance in hand</h3><div class="big">${naira(t.balance)}</div></div>
       <div class="figures" style="grid-template-columns:1fr 1fr"><div><b class="in">${naira(t.totalIn)}</b><span>Total contributed</span></div><div><b class="out">${naira(t.totalOut)}</b><span>Total paid out</span></div></div></section>
@@ -702,6 +953,7 @@ function memberForm(id){
     const bt=db.batch();
     memberWrites(bt,id,{name,rank:f.rank.trim(),forceNo:f.forceNo.trim(),command:f.command.trim(),status:f.status,dob:f.dob||'',dod:f.status==='deceased'?f.dod:'',note:f.note.trim(),phone:f.phone.trim()},id?m:null);
     await bt.commit();
+    logIt((id?'Edited member ':'Added member ')+name);
   });
 }
 function memberSheet(id){
@@ -716,10 +968,12 @@ function memberSheet(id){
     ${helped.length?`<h3>Members contributed for ${esc(m.name)}</h3><div class="panel">${helped.map(a=>`<div class="row"><span class="row-main"><b>${esc(a.title)}</b><small>${[esc(a.reason||''),fdate(a.opened)].filter(Boolean).join(' · ')}</small></span><b class="num in">${naira(stats(a).raised)}</b></div>`).join('')}</div>`:''}
     <h3>Own contributions: ${naira(total)} in ${paidN} of ${hist.length} appeals</h3>
     <div class="panel">${hist.length?hist.map(h=>`<div class="row"><span class="row-main"><b>${esc(h.a.title)}</b><small>${fdate(h.a.opened)}</small></span>${h.p?`<span class="pill paid num">${naira(h.p.a)}</span>`:'<span class="pill unpaid">Not paid</span>'}</div>`).join(''):empty('No appeals yet','')}</div>
+    ${memberExtras(m)}
     <div class="actions">${S.admin?`<button class="btn" type="button" data-act="member-edit" data-id="${esc(id)}">Edit</button>`:''}<button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+  if(m.status==='deceased'&&S.tributes[id]&&S.tributes[id].hasImg) loadTribImg(id);
 }
-function appealForm(id){
-  const a=id?S.appeals.find(x=>x.id===id)||{}:{};
+function appealForm(id,pre){
+  const a=id?S.appeals.find(x=>x.id===id)||{}:(pre||{});
   const last=id?{}:[...S.appeals].sort(byDateDesc('opened'))[0]||{};
   openSheet(`<h2>${id?'Edit appeal':'New appeal'}</h2>
     <label>What is it for?<input id="a-title" name="title" value="${esc(a.title)}" placeholder="e.g. Burial support for a course mate"></label>
@@ -736,6 +990,8 @@ function appealForm(id){
     const body={title:need(f.title,'Say what the appeal is for.'),beneficiary:f.beneficiary.trim(),reason:f.reason,target:Number(f.target)||0,perMember:Number(f.perMember)||0,opened:f.opened||today(),deadline:f.deadline,payBank:f.payBank.trim(),payName:f.payName.trim(),payNo:f.payNo.trim()};
     if(id) await db.doc('appeals/'+id).update(body);
     else await db.collection('appeals').doc().set({...body,status:'open',paid:{}});
+    if(!id&&pre&&pre.supportId) await db.doc('support/'+pre.supportId).delete().catch(()=>{});
+    logIt((id?'Edited appeal ':'Opened appeal ')+body.title);
   });
 }
 function paySheet(mid){
@@ -750,11 +1006,16 @@ function paySheet(mid){
     const bt=db.batch(); bt.update(db.doc('appeals/'+a.id),{['paid.'+mid]:{a:amt,d:f.date||today()}});
     S.claims.filter(x=>x.appeal===a.id&&x.mid===mid).forEach(x=>bt.delete(db.doc('claims/'+x.id)));
     await bt.commit();
+    logIt('Recorded payment of '+naira(amt)+' by '+m.name+' on '+a.title);
   });
 }
 function payoutForm(id){
-  const p=id?S.payouts.find(x=>x.id===id)||{}:{};
-  openSheet(`<h2>${id?'Edit payout':'Record payout'}</h2>
+  const p=id?S.payouts.find(x=>x.id===id)||{}:{}, me=auth.currentUser.uid, pending=id&&p.status==='pending';
+  const status=!id?'<p class="note">After you save, a second exco must approve this payout before it counts in the balance.</p>'
+    :pending?(p.by&&p.by!==me?`<div class="banner publish"><span>Recorded by ${esc(exName(p.by))}. Waiting for a second exco.</span><button class="btn small" type="button" data-act="payout-ok" data-id="${esc(id)}">Approve payout</button></div>`
+      :'<p class="note">Waiting for another exco to approve this payout. It does not count in the balance until then.</p>')
+    :`<p class="note">${p.approvedBy?'Approved by '+esc(exName(p.approvedBy))+'. ':''}Saving changes sends it back for approval by a second exco.</p>`;
+  openSheet(`<h2>${id?'Payout':'Record payout'}</h2>${status}
     <label>Paid to<input id="o-rec" name="recipient" list="names2" value="${esc(p.recipient)}"><datalist id="names2">${S.members.map(m=>`<option value="${esc(m.name)}">`).join('')}</datalist></label>
     <div class="two"><label>Amount (₦)<input id="o-amt" name="amount" type="number" inputmode="numeric" min="0" value="${esc(p.amount||'')}"></label><label>Date<input id="o-date" name="date" type="date" value="${esc(p.date||today())}"></label></div>
     <label>From which appeal?<select id="o-appeal" name="appealId">${opt('',p.appealId||'','Not tied to an appeal')}${S.appeals.map(a=>opt(a.id,p.appealId||'',a.title)).join('')}</select></label>
@@ -762,9 +1023,17 @@ function payoutForm(id){
     ${sheetButtons('Save payout',id?'payout-del':'',id)}`,
   async f=>{
     const amt=Number(f.amount); if(!(amt>0)) throw {userMessage:'Enter the amount paid out.'};
-    const body={recipient:need(f.recipient,'Say who received the money.'),amount:amt,date:f.date||today(),appealId:f.appealId,purpose:f.purpose.trim()};
+    const body={recipient:need(f.recipient,'Say who received the money.'),amount:amt,date:f.date||today(),appealId:f.appealId,purpose:f.purpose.trim(),by:me,status:'pending',at:p.at||now()};
     await (id?db.doc('payouts/'+id):db.collection('payouts').doc()).set(body);
+    logIt((id?'Edited payout: ':'Recorded payout: ')+naira(amt)+' to '+body.recipient+' (awaiting approval)');
   });
+}
+function pendingPayoutsSheet(){
+  const me=auth.currentUser.uid, list=pendingPayouts().sort(byDateDesc('date'));
+  openSheet(`<h2>Payouts awaiting approval</h2><p class="note">A payout counts in the balance only after a second exco approves it. Check it against the bank record first.</p>
+    <div class="panel">${list.length?list.map(p=>`<div class="row" style="align-items:flex-start"><span class="row-main"><b>${naira(p.amount)} to ${esc(p.recipient)}</b><small>${[fdate(p.date),p.purpose,'Recorded by '+exName(p.by)].filter(Boolean).map(esc).join(' · ')}</small>
+      <span class="actions" style="margin-top:6px">${p.by&&p.by!==me?`<button class="btn small" type="button" data-act="payout-ok" data-id="${esc(p.id)}">Approve</button>`:'<span class="pill type">Yours: another exco must approve</span>'}<button class="btn small ghost" type="button" data-act="payout-edit" data-id="${esc(p.id)}">Open</button></span></span></div>`).join(''):empty('Nothing waiting','New payouts show here until a second exco approves them.')}</div>
+    <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
 }
 function noticeForm(id){
   const n=id?S.notices.find(x=>x.id===id)||{}:{};
@@ -778,6 +1047,7 @@ function noticeForm(id){
   async f=>{
     const body={type:f.type,title:need(f.title,'Give the notice a headline.'),body:f.body.trim(),eventDate:f.eventDate,venue:f.venue.trim(),pinned:f.pinned==='on',posted:n.posted||today()};
     await (id?db.doc('notices/'+id):db.collection('notices').doc()).set(body);
+    logIt((id?'Edited notice: ':'Posted notice: ')+body.title);
   });
 }
 function courseForm(){
@@ -785,7 +1055,7 @@ function courseForm(){
     <label>Course or set name<input id="c-name" name="name" value="${esc(S.meta.name)}" placeholder="e.g. NPF Course 55"></label>
     <label>Line under the name<input id="c-detail" name="detail" value="${esc(S.meta.detail)}" placeholder="e.g. Police College, Ikeja"></label>
     ${sheetButtons('Save')}`,
-  async f=>{ await db.doc('meta/course').set({name:f.name.trim(),detail:f.detail.trim()}); });
+  async f=>{ await db.doc('meta/course').set({name:f.name.trim(),detail:f.detail.trim()}); logIt('Changed the course name to '+f.name.trim()); });
 }
 
 async function put(bt){
@@ -839,6 +1109,7 @@ function excoForm(id){
   async f=>{
     const body={role:need(f.role,'Enter the office, e.g. Chairman.'),name:need(f.name,'Enter the exco’s name.'),phone:f.phone.trim()};
     await (id?db.doc('excos/'+id):db.collection('excos').doc()).set(body);
+    logIt((id?'Edited exco list: ':'Added to exco list: ')+body.role+', '+body.name);
   });
 }
 function matchPayments(text,defAmt,paid){
@@ -874,7 +1145,7 @@ function bulkPaySheet(id){
     if(!r.total) throw {userMessage:'Paste at least one Force No. or name.'};
     if(r.noAmount) throw {userMessage:'Enter the amount each member paid.'};
     const add=Object.fromEntries(Object.entries(r.pay).map(([k,v])=>[k,{a:v,d:f.date||today()}])), n=Object.keys(add).length;
-    if(n){ const bt=db.batch(); bt.update(db.doc('appeals/'+id),Object.fromEntries(Object.entries(add).map(([k,v])=>['paid.'+k,v])));
+    if(n){ logIt('Bulk payment: '+n+' members marked paid on '+cur.title); const bt=db.batch(); bt.update(db.doc('appeals/'+id),Object.fromEntries(Object.entries(add).map(([k,v])=>['paid.'+k,v])));
       S.claims.filter(x=>x.appeal===id&&add[x.mid]).slice(0,300).forEach(x=>bt.delete(db.doc('claims/'+x.id)));
       await bt.commit(); }
     if(r.missed.length){ $('#b-rows').value=r.missed.join('\n'); throw {userMessage:n+' marked as paid'+(r.already?', '+r.already+' had already paid':'')+'. The lines left in the box were not recognised. Correct them and tap again.'}; }
@@ -921,6 +1192,7 @@ function importForm(){
       await put(bt);
       $('#import-note').textContent='Added '+Math.min(i+200,fresh.length)+' of '+fresh.length+'…';
     }
+    if(fresh.length) logIt('Imported '+fresh.length+' members');
   });
 }
 
@@ -932,7 +1204,7 @@ sheet.addEventListener('submit',async e=>{
   try{ await sheet._submit(f); closeSheet(); }catch(x){ fail(x); btn.disabled=false; }
 });
 sheet.addEventListener('click',e=>{ if(e.target===sheet) closeSheet(); });
-document.addEventListener('change',e=>{ if(e.target.id==='f-status') $('#dod-wrap').hidden=e.target.value!=='deceased'; });
+document.addEventListener('change',e=>{ if(e.target.id==='f-status') $('#dod-wrap').hidden=e.target.value!=='deceased'; if(e.target.id==='sum-month') $('#r-text').value=summaryText(e.target.value); });
 document.addEventListener('input',e=>{
   if(e.target.id==='q-members'){ S.q=e.target.value; $('#list').innerHTML=views.members.list(); }
   if(e.target.id==='q-pay'){ S.payQ=e.target.value; $('#list').innerHTML=views.contributions.list(); }
@@ -951,22 +1223,22 @@ document.addEventListener('click',async e=>{
     case 'member-new': memberForm(); break;
     case 'member-edit': memberForm(id); break;
     case 'member-del': remove(b,async()=>{ const m=memberById(id)||{}, n=norm(m.forceNo), bt=db.batch(), gone={['m.'+id]:firebase.firestore.FieldValue.delete()};
-      bt.update(db.doc('public/members'),gone); bt.update(db.doc('private/members'),gone); if(n.length>=3&&m.status!=='deceased') bt.delete(db.doc('roster/'+n)); await bt.commit(); }); break;
+      bt.update(db.doc('public/members'),gone); bt.update(db.doc('private/members'),gone); if(n.length>=3&&m.status!=='deceased') bt.delete(db.doc('roster/'+n)); await bt.commit(); logIt('Removed member '+(m.name||'')); }); break;
     case 'appeal': S.appeal=id; S.payQ=''; if(S.view!=='contributions') location.hash='contributions'; else { render(); window.scrollTo(0,0); } break;
     case 'appeal-back': S.appeal=null; render(); break;
     case 'appeal-new': appealForm(); break;
     case 'appeal-edit': appealForm(id); break;
     case 'appeal-toggle': { const a=S.appeals.find(x=>x.id===id); if(!a||!db) break; b.disabled=true;
-      try{ await db.doc('appeals/'+id).update(a.status==='closed'?{status:'open'}:{status:'closed',expected:living().length}); }catch(x){ b.disabled=false; } break; }
-    case 'appeal-del': remove(b,async()=>{ await db.doc('appeals/'+id).delete(); S.appeal=null; }); break;
+      try{ await db.doc('appeals/'+id).update(a.status==='closed'?{status:'open'}:{status:'closed',expected:living().length,closedAt:today()}); logIt((a.status==='closed'?'Reopened appeal ':'Closed appeal ')+a.title); }catch(x){ b.disabled=false; } break; }
+    case 'appeal-del': remove(b,async()=>{ const t=(S.appeals.find(x=>x.id===id)||{}).title||''; await db.doc('appeals/'+id).delete(); S.appeal=null; logIt('Deleted appeal '+t); }); break;
     case 'pay': paySheet(id); break;
-    case 'pay-del': remove(b,()=>db.doc('appeals/'+S.appeal).update({['paid.'+id]:firebase.firestore.FieldValue.delete()})); break;
+    case 'pay-del': remove(b,async()=>{ const a=S.appeals.find(x=>x.id===S.appeal)||{}; await db.doc('appeals/'+S.appeal).update({['paid.'+id]:firebase.firestore.FieldValue.delete()}); logIt('Removed payment by '+((memberById(id)||{}).name||'')+' on '+(a.title||'')); }); break;
     case 'payout-new': payoutForm(); break;
     case 'payout-edit': payoutForm(id); break;
-    case 'payout-del': remove(b,()=>db.doc('payouts/'+id).delete()); break;
+    case 'payout-del': remove(b,async()=>{ const p=S.payouts.find(x=>x.id===id)||{}; await db.doc('payouts/'+id).delete(); logIt('Deleted payout: '+naira(p.amount)+' to '+(p.recipient||'')); }); break;
     case 'notice-new': noticeForm(); break;
     case 'notice-edit': noticeForm(id); break;
-    case 'notice-del': remove(b,()=>db.doc('notices/'+id).delete()); break;
+    case 'notice-del': remove(b,async()=>{ const t=(S.notices.find(x=>x.id===id)||{}).title||''; await db.doc('notices/'+id).delete(); logIt('Deleted notice: '+t); }); break;
     case 'course-edit': courseForm(); break;
     case 'import': importForm(); break;
     case 'payfilter': S.payFilter=id; render(); break;
@@ -981,8 +1253,46 @@ document.addEventListener('click',async e=>{
       b.disabled=false; break;
     case 'exco-new': excoForm(); break;
     case 'exco-edit': excoForm(id); break;
-    case 'exco-del': remove(b,()=>db.doc('excos/'+id).delete()); break;
+    case 'exco-del': remove(b,async()=>{ const e=S.excos.find(x=>x.id===id)||{}; await db.doc('excos/'+id).delete(); logIt('Removed from exco list: '+(e.role||'')+', '+(e.name||'')); }); break;
     case 'lock': memberLock(); break;
+    case 'pin-back': S.pendingNo=''; memberLock(); break;
+    case 'pin-change': pinChangeForm(); break;
+    case 'pin-reset': remove(b,async()=>{ const m=memberById(id)||{}, n=norm(m.forceNo), bt=db.batch(); bt.delete(db.doc('pins/'+n)); bt.delete(db.doc('pinflags/'+n)); await bt.commit(); logIt('Reset the PIN of '+(m.name||'')); }); break;
+    case 'log': logSheet(); break;
+    case 'summary': summarySheet(); break;
+    case 'payouts-pending': pendingPayoutsSheet(); break;
+    case 'payout-ok': { const p=S.payouts.find(x=>x.id===id); if(!p) break; b.disabled=true;
+      try{ await db.doc('payouts/'+id).update({status:'approved',approvedBy:auth.currentUser.uid,approvedAt:now()}); logIt('Approved payout: '+naira(p.amount)+' to '+p.recipient); closeSheet(); }
+      catch(x){ fail(x.code==='permission-denied'?{userMessage:'A payout must be approved by a different exco from the one who recorded it.'}:x); b.disabled=false; }
+      break; }
+    case 'my-details': myDetailsForm(); break;
+    case 'changes': changesSheet(); break;
+    case 'change-ok': { const c=S.changes.find(x=>x.id===id), m=memberById(id); if(!c||!m) break; b.disabled=true;
+      try{ const bt=db.batch(); bt.set(db.doc('public/members'),{m:{[id]:{rank:c.rank,command:c.command}}},{merge:true});
+        if(c.phone) bt.set(db.doc('private/members'),{m:{[id]:{phone:c.phone}}},{merge:true});
+        bt.delete(db.doc('changes/'+id)); await bt.commit(); S.changes=S.changes.filter(x=>x.id!==id); logIt('Approved detail update for '+m.name); changesSheet(); render(); }
+      catch(x){ fail(x); b.disabled=false; } break; }
+    case 'change-no': b.disabled=true; try{ await db.doc('changes/'+id).delete(); S.changes=S.changes.filter(x=>x.id!==id); logIt('Declined detail update for '+((memberById(id)||{}).name||'')); changesSheet(); render(); }catch(x){ fail(x); b.disabled=false; } break;
+    case 'support-new': supportForm(); break;
+    case 'support-list': supportSheet(); break;
+    case 'support-appeal': { const r=S.support.find(x=>x.id===id); if(!r) break; const m=memberById(r.mid)||{};
+      appealForm('',{beneficiary:m.name||'',reason:REASONS.includes(r.kind)?r.kind:'Other',title:(r.kind==='Wedding'?'Wedding support for ':r.kind==='Bereavement'?'Bereavement support for ':'Support for ')+(m.name||''),supportId:id}); break; }
+    case 'support-done': b.disabled=true; try{ const r=S.support.find(x=>x.id===id)||{}; await db.doc('support/'+id).delete(); S.support=S.support.filter(x=>x.id!==id); logIt('Marked as handled: support request from '+((memberById(r.mid)||{}).name||'')); supportSheet(); render(); }catch(x){ fail(x); b.disabled=false; } break;
+    case 'rsvp': { const [nid,g]=String(id).split('|'); if(!S.me) break; b.disabled=true;
+      try{ await db.doc('rsvp/'+nid+'_'+S.me).set({notice:nid,mid:S.me,going:g==='1',at:now()}); }catch(x){} b.disabled=false; break; }
+    case 'rsvp-list': rsvpSheet(id); break;
+    case 'poll-new': pollForm(); break;
+    case 'vote': { const [pid,i]=String(id).split('|'); if(!S.me) break; b.disabled=true;
+      try{ await db.doc('votes/'+pid+'_'+S.me).set({poll:pid,mid:S.me,choice:Number(i),at:now()}); S.myVotes[pid]=Number(i); render(); }
+      catch(x){ S.myVotes[pid]=-1; b.disabled=false; b.textContent='This poll is closed or you have already voted'; } break; }
+    case 'poll-close': { const p=S.polls.find(x=>x.id===id); if(!p) break; b.disabled=true;
+      const vs=S.votes.filter(v=>v.poll===id), results=(p.options||[]).map((_,i)=>vs.filter(v=>v.choice===i).length);
+      try{ await db.doc('polls/'+id).update({open:false,results,total:vs.length,closedAt:now()}); logIt('Closed poll: '+p.question); }catch(x){ b.disabled=false; } break; }
+    case 'poll-del': { const p=S.polls.find(x=>x.id===id)||{};
+      if(!b.dataset.armed){ b.dataset.armed='1'; b.textContent='Tap again to delete'; break; } b.disabled=true;
+      try{ const bt=db.batch(); bt.delete(db.doc('polls/'+id)); S.votes.filter(v=>v.poll===id).slice(0,450).forEach(v=>bt.delete(db.doc('votes/'+v.id))); await bt.commit(); logIt('Deleted poll: '+(p.question||'')); }catch(x){ b.disabled=false; } break; }
+    case 'tribute': tributeForm(id); break;
+    case 'tribute-del': remove(b,async()=>{ const bt=db.batch(); bt.delete(db.doc('tributes/'+id)); bt.delete(db.doc('tributeimg/'+id)); await bt.commit(); logIt('Removed tribute to '+((memberById(id)||{}).name||'')); }); break;
     case 'install': if(!installEvt) break; { const ev=installEvt; installEvt=null; try{ ev.prompt(); await ev.userChoice; }catch(x){} main.dataset.screen=''; render(); } break;
     case 'go': show(id); break;
     case 'menu': menuSheet(); break;
@@ -995,12 +1305,12 @@ document.addEventListener('click',async e=>{
       try{ await confirmClaims(list); claimsSheet(S.claimsFor); render(); }catch(x){ fail(x); b.disabled=false; }
       break; }
     case 'claim-no': b.disabled=true;
-      try{ const bt=db.batch(); bt.update(db.doc('claims/'+id),{rejected:true,proof:false}); bt.delete(db.doc('proofs/'+id)); await bt.commit(); S.claims=S.claims.map(c=>c.id===id?{...c,rejected:true,proof:false}:c); claimsSheet(S.claimsFor); render(); }catch(x){ fail(x); b.disabled=false; }
+      try{ const bt=db.batch(); bt.update(db.doc('claims/'+id),{rejected:true,proof:false}); bt.delete(db.doc('proofs/'+id)); await bt.commit(); { const c=S.claims.find(x=>x.id===id)||{}; logIt('Rejected a payment claim by '+((memberById(c.mid)||{}).name||'')); } S.claims=S.claims.map(c=>c.id===id?{...c,rejected:true,proof:false}:c); claimsSheet(S.claimsFor); render(); }catch(x){ fail(x); b.disabled=false; }
       break;
     case 'app-ok': case 'app-all': { const list=act==='app-all'?S.applications:S.applications.filter(x=>x.id===id); b.disabled=true;
       try{ await approveApps(list); appsSheet(); render(); }catch(x){ fail(x); b.disabled=false; }
       break; }
-    case 'app-no': b.disabled=true; try{ await db.doc('applications/'+id).delete(); S.applications=S.applications.filter(x=>x.id!==id); appsSheet(); render(); }catch(x){ fail(x); b.disabled=false; } break;
+    case 'app-no': b.disabled=true; try{ logIt('Declined a registration from '+((S.applications.find(x=>x.id===id)||{}).name||'')); await db.doc('applications/'+id).delete(); S.applications=S.applications.filter(x=>x.id!==id); appsSheet(); render(); }catch(x){ fail(x); b.disabled=false; } break;
     case 'signout': closeSheet(); S.screen='lock'; auth.signOut(); break;
     case 'recheck': await enter(auth.currentUser); if(S.screen==='pending') gateMsg('Not approved yet. Ask an exco to approve you under Manage excos.'); break;
     case 'forgot': { const em=($('#login-email').value||'').trim();
@@ -1013,19 +1323,21 @@ document.addEventListener('click',async e=>{
       try{ await bt.commit(); await enter(u); }catch(x){ b.disabled=false; gateMsg(authMsg(x)); }
       break; }
     case 'admin-ok': { const r=S.requests.find(x=>x.id===id); if(!r) break; b.disabled=true; const bt=db.batch();
-      bt.set(db.doc('admins/'+id),{email:r.email||'',name:r.name||'',at:now(),by:auth.currentUser.uid}); bt.delete(db.doc('requests/'+id));
+      bt.set(db.doc('admins/'+id),{email:r.email||'',name:r.name||'',at:now(),by:auth.currentUser.uid}); bt.delete(db.doc('requests/'+id)); logIt('Gave exco access to '+(r.name||r.email||''));
       try{ await bt.commit(); S.requests=S.requests.filter(x=>x.id!==id); if(!S.admins.some(x=>x.id===id)) S.admins=[...S.admins,{id,email:r.email,name:r.name}]; adminsSheet(); render(); }catch(x){ fail(x); b.disabled=false; }
       break; }
     case 'admin-no': b.disabled=true; try{ await db.doc('requests/'+id).delete(); S.requests=S.requests.filter(x=>x.id!==id); adminsSheet(); render(); }catch(x){ fail(x); b.disabled=false; } break;
-    case 'admin-del': remove(b,()=>db.doc('admins/'+id).delete()); break;
+    case 'admin-del': remove(b,async()=>{ const a=S.admins.find(x=>x.id===id)||{}; await db.doc('admins/'+id).delete(); logIt('Removed exco access from '+(a.name||a.email||'')); }); break;
   }
 });
 document.addEventListener('submit',async e=>{
-  const fid=e.target.id; if(!['unlock-form','login-form','signup-form','register-form'].includes(fid)) return;
+  const fid=e.target.id; if(!['unlock-form','login-form','signup-form','register-form','pin-form','newpin-form'].includes(fid)) return;
   e.preventDefault(); const btn=e.target.querySelector('[type=submit]'), label=btn.textContent;
   gateMsg(''); btn.disabled=true; btn.textContent='Please wait…';
   try{
     if(fid==='unlock-form') await tryUnlock($('#unlock-no').value);
+    else if(fid==='pin-form') await pinSignIn($('#pin-1').value.trim());
+    else if(fid==='newpin-form') await pinCreate($('#pin-1').value.trim(),$('#pin-2').value.trim());
     else if(fid==='register-form'){
       const g=k=>$('#reg-'+k).value.trim(), name=g('name'), no=g('force');
       if(!name) throw {userMessage:'Enter your full name.'};
@@ -1049,6 +1361,7 @@ window.addEventListener('hashchange',route);
 
 /* ---------- start ---------- */
 function boot(){
+  clearData();
   window.addEventListener('beforeinstallprompt',e=>{ e.preventDefault(); installEvt=e; main.dataset.screen=''; render(); });
   window.addEventListener('appinstalled',()=>{ installEvt=null; main.dataset.screen=''; render(); });
   if('serviceWorker' in navigator&&location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(()=>{});
