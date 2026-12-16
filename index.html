@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-86M8h1C09gJ0nwxmHviACixYdKj14Z28s0puYrxPwX8=' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://npf-course-55.firebaseapp.com; frame-src https://npf-course-55.firebaseapp.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-wfByVfJXvoyJAUMz8CVZDeHkWOWpVwEErU/i6U2eOpE=' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://npf-course-55.firebaseapp.com; frame-src https://npf-course-55.firebaseapp.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Course 55">
@@ -180,6 +180,7 @@ let db=null, auth=null, unsubs=[], subTimer=0, enterSeq=0;
 const dl={save:async({filename,data})=>{ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([data],{type:'text/csv'})); a.download=filename; document.body.append(a); a.click(); a.remove(); }};
 const norm=v=>{ const t=String(v||''), d=t.replace(/\D/g,''); return d.length>=3?d:t.toUpperCase().replace(/[^A-Z0-9]/g,''); };
 const now=()=>new Date().toISOString();
+const VAPID_PUBLIC='BESe7-LXpUa0rRu-raGGxGNAIMpg6pwhghEncZtJ6wmaAmpJ1t-Ol3l3xyI3dXg93Rsk_KCN5gBvyjEhgsnAnnI';
 const safeImg=v=>{ v=String(v||''); return /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(v)?v:''; };
 function clearData(){ S.rsvp=[]; S.polls=[]; S.tributes={}; S.support=[]; S.changes=[]; S.votes=[]; S.pinSet=new Set(); S.myVotes={}; S.myChange=null; S.myNo=''; S.members=[]; S.rawMembers=[]; S.priv={}; S.contacts={}; S.appeals=[]; S.payouts=[]; S.notices=[]; S.excos=[]; S.requests=[]; S.admins=[]; S.applications=[]; S.claims=[]; }
 /* Public member details and exco-only details are kept apart, so members never receive Force Nos., phones or notes. */
@@ -429,6 +430,62 @@ function noteForm(id){
     setTimeout(notesSheet,0);
   });
 }
+const pushOK=()=>'serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;
+const b64u=s=>{ s=s.replace(/-/g,'+').replace(/_/g,'/'); const r=atob(s+'==='.slice((s.length+3)%4)); return Uint8Array.from(r,c=>c.charCodeAt(0)); };
+async function subId(ep){ const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(ep)); return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''); }
+const swReady=()=>Promise.race([navigator.serviceWorker.ready,new Promise((_,no)=>setTimeout(()=>no({userMessage:'The app is still setting up on this phone. Close it, open it again, then try once more.'}),8000))]);
+async function pushState(){
+  if(!pushOK()) return isIOS()&&!isStandalone()?'ios':'unsupported';
+  if(Notification.permission==='denied') return 'denied';
+  try{ const reg=await navigator.serviceWorker.getRegistration(); const sub=reg&&await reg.pushManager.getSubscription(); return sub?'on':'off'; }catch(e){ return 'off'; }
+}
+async function pushSheet(){
+  const st=await pushState();
+  const text={
+    on:'<p class="note"><b>Notifications are on</b> for this phone. You will get birthday wishes, new notices, new appeals and messages from the excos.</p>',
+    off:'<p class="note">Get birthday wishes, new notices, new appeals and messages from the excos on this phone, even when the app is closed.</p>',
+    ios:'<p class="note">On iPhone, notifications work only in the app on your Home Screen. In Safari, tap Share, then \u201cAdd to Home Screen\u201d. Open the app from the new icon, then come back here. You need iOS 16.4 or newer.</p>',
+    unsupported:'<p class="note">This browser cannot receive notifications. On Android, open the app in Chrome. On iPhone, open it from its Home Screen icon.</p>',
+    denied:'<p class="note">Notifications are blocked for this app. Allow them in your phone\u2019s settings for this app or browser, then come back here.</p>'}[st];
+  let send='';
+  if(S.admin){
+    let info=''; try{ const d=await db.doc('meta/push').get(); if(d.exists){ const x=d.data(); info=`<p class="note">${Number(x.subs)||0} ${Number(x.subs)===1?'phone has':'phones have'} notifications on.${x.lastRun?' Last check '+ftime(x.lastRun)+'.':''}</p>`; } }catch(e){}
+    send=`<h3>Send to all members</h3>${info||'<p class="note">Sending has not been set up yet, or has not run yet.</p>'}
+      <label>Title<input id="pq-title" name="title" maxlength="60" placeholder="For example: Meeting reminder" autocomplete="off"></label>
+      <label>Message<textarea id="pq-body" name="body" rows="3" maxlength="200" placeholder="Keep it short. It shows on the lock screen."></textarea></label>
+      <p class="note">It reaches phones within about 15 minutes. Birthday wishes, remembrance days, new notices and new appeals are sent automatically.</p>`;
+  }
+  openSheet(`<h2>Phone notifications</h2>${text}
+    ${st==='off'?'<div class="actions"><button class="btn" type="button" data-act="push-on">Turn on notifications</button></div>':''}
+    ${st==='on'?'<div class="actions"><button class="btn small ghost" type="button" data-act="push-off">Turn off for this phone</button></div>':''}
+    <p class="err" id="push-err" hidden></p>${send}
+    <div class="actions">${S.admin?'<button class="btn" type="submit">Send notification</button>':''}<button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`,
+  S.admin?async f=>{
+    const title=need(f.title,'Give the notification a title.').slice(0,60), body=need(f.body,'Write the message.').slice(0,200), u=auth.currentUser;
+    await db.collection('pushqueue').doc().set({title,body,at:now(),by:u.uid,name:exName(u.uid)});
+    logIt('Sent a notification: '+title);
+    setTimeout(()=>openSheet('<h2>Notification queued</h2><p class="note">It will reach members\u2019 phones within about 15 minutes.</p><div class="actions"><button class="btn" type="button" data-act="sheet-close">Close</button></div>'),0);
+  }:null);
+}
+async function pushOn(b){
+  const err=$('#push-err'), show=m=>{ if(err){ err.textContent=m; err.hidden=false; } b.disabled=false; b.textContent='Turn on notifications'; };
+  b.disabled=true; b.textContent='Turning on\u2026';
+  try{
+    const perm=await Notification.requestPermission();
+    if(perm!=='granted') return show('Notifications were not allowed. Tap the button again and choose Allow.');
+    const reg=await swReady();
+    const sub=await reg.pushManager.getSubscription()||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64u(VAPID_PUBLIC)});
+    const j=sub.toJSON();
+    await db.doc('pushsubs/'+await subId(j.endpoint)).set({endpoint:j.endpoint,p256dh:j.keys.p256dh,auth:j.keys.auth,at:now()});
+    pushSheet();
+  }catch(x){ show((x&&x.userMessage)||(x&&x.code==='permission-denied'?'The new access rules have not been published in Firebase yet.':'Could not turn on notifications. Check your internet and try again.')); }
+}
+async function pushOff(b){
+  b.disabled=true;
+  try{ const reg=await navigator.serviceWorker.getRegistration(); const sub=reg&&await reg.pushManager.getSubscription();
+    if(sub){ const id=await subId(sub.endpoint); await sub.unsubscribe(); await db.doc('pushsubs/'+id).delete().catch(()=>{}); } }catch(e){}
+  pushSheet();
+}
 function logSheet(){
   openSheet(`<h2>Activity log</h2><p class="note">Every change made by an exco, newest first. Nobody can edit or delete these entries.</p>
     <div class="panel" id="log-list"><div class="empty">Loading…</div></div>
@@ -620,6 +677,7 @@ function menuSheet(){
     <button class="btn ghost" type="button" data-act="changes">Detail updates${S.changes.length?' ('+S.changes.length+')':''}</button>
     <button class="btn ghost" type="button" data-act="poll-new">New poll</button>
     <button class="btn ghost" type="button" data-act="summary">Monthly summary</button>
+    <button class="btn ghost" type="button" data-act="push">Phone notifications</button>
     <button class="btn ghost" type="button" data-act="notes">Exco notes</button>
     <button class="btn ghost" type="button" data-act="log">Activity log</button>
     <button class="btn ghost" type="button" data-act="backup">Download records</button>
@@ -764,7 +822,7 @@ function myRecord(){
     <div class="between" style="color:inherit"><h2>${esc([m.rank,m.name].filter(Boolean).join(' '))}</h2><button class="link" data-act="member" data-id="${esc(m.id)}">My payments</button></div>
     <p class="note">You have contributed ${naira(total)} in ${n} of ${S.appeals.length} appeals.</p>
     ${S.myChange?'<p class="note">Your detail update is waiting for an exco to approve it.</p>':''}
-    <div class="actions"><button class="btn small ghost" data-act="my-details">Update my details</button><button class="btn small ghost" data-act="support-new">Ask for support</button><button class="btn small ghost" data-act="pin-change">Change PIN</button></div></div>
+    <div class="actions"><button class="btn small ghost" data-act="my-details">Update my details</button><button class="btn small ghost" data-act="support-new">Ask for support</button><button class="btn small ghost" data-act="pin-change">Change PIN</button><button class="btn small ghost" data-act="push">Notifications</button></div></div>
     ${owing.length?owing.map(a=>`<button class="row" data-act="appeal" data-id="${esc(a.id)}"><span class="row-main"><b>${esc(a.title)}</b><small>${[Number(a.perMember)?'Suggested '+naira(a.perMember):'',a.deadline?'Closes '+fdate(a.deadline):''].filter(Boolean).join(' · ')}</small></span>${waiting(a.id,m.id)?'<span class="pill type">Awaiting confirmation</span>':'<span class="pill unpaid">Not paid</span>'}</button>`).join(''):'<div class="row"><span class="row-main"><small>You are up to date on every open appeal.</small></span><span class="pill paid">Up to date</span></div>'}
   </section>`;
 }
@@ -1296,6 +1354,9 @@ document.addEventListener('click',async e=>{
     case 'pin-reset': remove(b,async()=>{ const m=memberById(id)||{}, n=norm(m.forceNo), bt=db.batch(); bt.delete(db.doc('pins/'+n)); bt.delete(db.doc('pinflags/'+n)); await bt.commit(); logIt('Reset the PIN of '+(m.name||'')); }); break;
     case 'log': logSheet(); break;
     case 'notes': notesSheet(); break;
+    case 'push': pushSheet(); break;
+    case 'push-on': pushOn(b); break;
+    case 'push-off': pushOff(b); break;
     case 'note-new': noteForm(); break;
     case 'note-view': noteView(id); break;
     case 'note-edit': noteForm(id); break;
