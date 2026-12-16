@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-9mJiWFHRH8E1lMCXuf4JxdMNpMBBBwF+pzRGSzgCU1U=' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://npf-course-55.firebaseapp.com; frame-src https://npf-course-55.firebaseapp.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-86M8h1C09gJ0nwxmHviACixYdKj14Z28s0puYrxPwX8=' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://npf-course-55.firebaseapp.com; frame-src https://npf-course-55.firebaseapp.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Course 55">
@@ -246,7 +246,7 @@ const approvedPayouts=()=>S.payouts.filter(p=>p.status!=='pending');
 const pendingPayouts=()=>S.payouts.filter(p=>p.status==='pending');
 /* Decides what a signed-in person sees: a member (Force No.), an exco, the first-exco setup, or a waiting request. */
 async function enter(u){
-  const my=++enterSeq; stopSubs(); S.admin=false; S.me=''; clearData();
+  const my=++enterSeq; stopSubs(); S.admin=false; S.me=''; clearData(); S.exNotes=null; if(sheet){ closeSheet(); sheet.innerHTML=''; sheet._submit=null; }
   try{
     if(!u){ show(['login','signup','register','applied','pin','newpin'].includes(S.screen)?S.screen:'lock'); return; }
     if(u.isAnonymous){
@@ -398,6 +398,36 @@ function appsSheet(){
         ${dup?'<span class="pill unpaid" style="align-self:flex-start">Force No. already on the register</span>':''}
         <span class="actions" style="margin-top:6px">${dup?'':`<button class="btn small" type="button" data-act="app-ok" data-id="${esc(a.id)}">Approve</button>`}<button class="btn small ghost" type="button" data-act="app-no" data-id="${esc(a.id)}">Decline</button></span></span></div>`; }).join(''):empty('No registrations waiting','New members tap Register on the first screen. Their details show here.')}</div>
     <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+}
+function notesSheet(){
+  openSheet(`<h2>Exco notes</h2><p class="note">Only excos can see these notes. Members never see them.</p>
+    <div class="actions"><button class="btn small" type="button" data-act="note-new">New note</button></div>
+    <div class="panel" id="notes-list"><div class="empty">Loading…</div></div>
+    <div class="actions"><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
+  db.collection('exconotes').get().then(s=>{
+    const box=$('#notes-list'); if(!box) return;
+    S.exNotes=s.docs.map(x=>({...x.data(),id:x.id})).sort((a,b)=>String(b.at).localeCompare(String(a.at)));
+    box.innerHTML=S.exNotes.length?S.exNotes.map(n=>`<button class="row" type="button" data-act="note-view" data-id="${esc(n.id)}"><span class="row-main"><b>${esc(n.title)}</b><small>${esc(n.name||'')}${n.at?' · '+ftime(n.at):''}</small></span></button>`).join(''):empty('No notes yet','Save things the excos need to keep, such as account emails, bank details or meeting minutes.');
+  }).catch(()=>{ const box=$('#notes-list'); if(box) box.innerHTML=empty('Not available yet','The new access rules have not been published in Firebase.'); });
+}
+function noteView(id){
+  const n=(S.exNotes||[]).find(x=>x.id===id); if(!n) return notesSheet();
+  openSheet(`<h2>${esc(n.title)}</h2><p class="note">${esc(n.name||'')}${n.at?' · '+ftime(n.at):''}</p>
+    <textarea id="r-text" readonly rows="8">${esc(n.body)}</textarea>
+    <div class="actions"><button class="btn" type="button" data-act="copy-area">Copy</button><button class="btn ghost" type="button" data-act="note-edit" data-id="${esc(n.id)}">Edit</button><button class="btn ghost" type="button" data-act="notes">Back</button></div>`);
+}
+function noteForm(id){
+  const n=id?(S.exNotes||[]).find(x=>x.id===id)||{}:{};
+  openSheet(`<h2>${id?'Edit note':'New note'}</h2>
+    <label>Title<input id="en-title" name="title" maxlength="120" value="${esc(n.title)}" autocomplete="off"></label>
+    <label>Note<textarea id="en-body" name="body" rows="8" maxlength="5000">${esc(n.body)}</textarea></label>
+    ${sheetButtons('Save note',id?'note-del':'',id)}`,
+  async f=>{
+    const title=need(f.title,'Give the note a title.').slice(0,120), body=String(f.body||'').slice(0,5000), u=auth.currentUser;
+    await (id?db.doc('exconotes/'+id):db.collection('exconotes').doc()).set({title,body,at:now(),by:u.uid,name:exName(u.uid)});
+    logIt((id?'Edited':'Added')+' the exco note "'+title+'"');
+    setTimeout(notesSheet,0);
+  });
 }
 function logSheet(){
   openSheet(`<h2>Activity log</h2><p class="note">Every change made by an exco, newest first. Nobody can edit or delete these entries.</p>
@@ -590,6 +620,7 @@ function menuSheet(){
     <button class="btn ghost" type="button" data-act="changes">Detail updates${S.changes.length?' ('+S.changes.length+')':''}</button>
     <button class="btn ghost" type="button" data-act="poll-new">New poll</button>
     <button class="btn ghost" type="button" data-act="summary">Monthly summary</button>
+    <button class="btn ghost" type="button" data-act="notes">Exco notes</button>
     <button class="btn ghost" type="button" data-act="log">Activity log</button>
     <button class="btn ghost" type="button" data-act="backup">Download records</button>
     <button class="btn danger" type="button" data-act="signout">Sign out</button></div>
@@ -771,7 +802,7 @@ function banner(){
   if(S.problem==='slow') return '<div class="banner">The records can’t be reached yet. Still trying.</div>';
   if(S.problem==='error') return '<div class="banner">The records are unavailable right now. Open the page again later.</div>';
   if(S.got.size<S.need) return '<div class="banner">Loading records…</div>';
-  if(!S.admin) return '<div class="banner publish"><span>You are signed in with your Force No.</span><button class="link" data-act="lock">Lock</button></div>';
+  if(!S.admin) return '<div class="banner publish"><span>You are signed in with your Force No.</span><button class="link" data-act="lock">Log out</button></div>';
   const missing=S.members.filter(m=>m.status!=='deceased'&&norm(m.forceNo).length<3).length;
   const pc=pendingClaims().length, pp=pendingPayouts().filter(p=>p.by!==auth.currentUser.uid).length, ch=S.changes.filter(c=>memberById(c.id)).length, sp=S.support.length;
   return (sp?`<div class="banner publish"><span>${sp===1?'1 member has':sp+' members have'} asked for support.</span><button class="btn small" data-act="support-list">Read</button></div>`:'')
@@ -1264,6 +1295,11 @@ document.addEventListener('click',async e=>{
     case 'pin-change': pinChangeForm(); break;
     case 'pin-reset': remove(b,async()=>{ const m=memberById(id)||{}, n=norm(m.forceNo), bt=db.batch(); bt.delete(db.doc('pins/'+n)); bt.delete(db.doc('pinflags/'+n)); await bt.commit(); logIt('Reset the PIN of '+(m.name||'')); }); break;
     case 'log': logSheet(); break;
+    case 'notes': notesSheet(); break;
+    case 'note-new': noteForm(); break;
+    case 'note-view': noteView(id); break;
+    case 'note-edit': noteForm(id); break;
+    case 'note-del': remove(b,async()=>{ const n=(S.exNotes||[]).find(x=>x.id===id)||{}; await db.doc('exconotes/'+id).delete(); logIt('Deleted the exco note "'+(n.title||'')+'"'); setTimeout(notesSheet,0); }); break;
     case 'summary': summarySheet(); break;
     case 'payouts-pending': pendingPayoutsSheet(); break;
     case 'payout-ok': { const p=S.payouts.find(x=>x.id===id); if(!p) break; b.disabled=true;
