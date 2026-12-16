@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-9mJiWFHRH8E1lMCXuf4JxdMNpMBBBwF+pzRGSzgCU1U=' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://npf-course-55.firebaseapp.com; frame-src https://npf-course-55.firebaseapp.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Course 55">
 <title>NPF Course 55 App</title>
@@ -152,15 +154,15 @@ dt{color:var(--muted)} dd{margin:0;overflow-wrap:anywhere}
 </div></nav>
 
 <dialog id="sheet"></dialog>
-<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore-compat.js"></script>
 <script>
 const $=(s,r=document)=>r.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const naira=n=>'₦'+Math.round(Number(n)||0).toLocaleString('en-NG');
 const ftime=t=>{ const d=new Date(t); return isNaN(d)?'':d.toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit'}); };
-const fdate=d=>{ if(!d) return ''; const t=new Date(d+'T00:00:00'); return isNaN(t)?String(d):t.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}); };
+const fdate=d=>{ if(!d) return ''; const t=new Date(d+'T00:00:00'); return isNaN(t)?esc(String(d)):t.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}); };
 const today=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
 const VIEWS=['home','members','contributions','account','notices'];
 const RANKS=['Constable','Corporal','Sergeant','Inspector','ASP','DSP','SP','CSP','ACP','DCP','CP','AIG','DIG'];
@@ -178,6 +180,7 @@ let db=null, auth=null, unsubs=[], subTimer=0, enterSeq=0;
 const dl={save:async({filename,data})=>{ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([data],{type:'text/csv'})); a.download=filename; document.body.append(a); a.click(); a.remove(); }};
 const norm=v=>{ const t=String(v||''), d=t.replace(/\D/g,''); return d.length>=3?d:t.toUpperCase().replace(/[^A-Z0-9]/g,''); };
 const now=()=>new Date().toISOString();
+const safeImg=v=>{ v=String(v||''); return /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(v)?v:''; };
 function clearData(){ S.rsvp=[]; S.polls=[]; S.tributes={}; S.support=[]; S.changes=[]; S.votes=[]; S.pinSet=new Set(); S.myVotes={}; S.myChange=null; S.myNo=''; S.members=[]; S.rawMembers=[]; S.priv={}; S.contacts={}; S.appeals=[]; S.payouts=[]; S.notices=[]; S.excos=[]; S.requests=[]; S.admins=[]; S.applications=[]; S.claims=[]; }
 /* Public member details and exco-only details are kept apart, so members never receive Force Nos., phones or notes. */
 function merge(){
@@ -276,9 +279,11 @@ async function tryUnlock(no){
 async function pinSignIn(pin){
   const n=S.pendingNo; if(!/^\d{4,6}$/.test(pin)) throw {userMessage:'Enter your PIN (4 to 6 digits).'};
   if(!auth.currentUser) await auth.signInAnonymously();
-  const h=await pinHash(n,pin);
-  try{ await db.doc('sessions/'+auth.currentUser.uid).set({no:n,h}); }
-  catch(x){ if(x&&x.code==='permission-denied') throw {userMessage:'Wrong PIN. Try again, or ask an exco to reset your PIN.'}; throw x; }
+  const h=await pinHash(n,pin), uid=auth.currentUser.uid; let gated=true;
+  try{ await db.doc('gate/'+n).set({by:uid,h,at:firebase.firestore.FieldValue.serverTimestamp()}); }
+  catch(x){ if(x&&x.code==='permission-denied') gated=false; else throw x; }
+  try{ await db.doc('sessions/'+uid).set({no:n,h}); }
+  catch(x){ if(x&&x.code==='permission-denied') throw {userMessage:gated?'Wrong PIN. Try again, or ask an exco to reset your PIN.':'Too many tries. Wait 10 seconds, then enter your PIN again.'}; throw x; }
   await enter(auth.currentUser);
 }
 async function pinCreate(p1,p2){
@@ -555,7 +560,7 @@ function tributeForm(mid){
   });
 }
 async function loadTribImg(mid){
-  let src=''; try{ const d=await db.doc('tributeimg/'+mid).get(); src=d.exists?String(d.data().img||''):''; }catch(e){}
+  let src=''; try{ const d=await db.doc('tributeimg/'+mid).get(); src=d.exists?safeImg(d.data().img):''; }catch(e){}
   const box=$('#trib-img'); if(!box||!src.startsWith('data:image/jpeg;base64,')) return;
   const im=document.createElement('img'); im.alt='Photo of '+((memberById(mid)||{}).name||''); im.style.cssText='width:100%;max-width:100%;border-radius:12px;border:1px solid var(--line)'; im.src=src; box.textContent=''; box.append(im);
 }
@@ -672,7 +677,7 @@ async function proofSheet(id){
   openSheet(`<h2>Screenshot</h2><p class="note">${esc(m.name)} · ${naira(c.amount)}. A screenshot can be edited, so still check the bank record.</p>
     <div id="proof-box" class="note">Loading…</div>
     <div class="actions"><button class="btn ghost" type="button" data-act="claims" data-id="${esc(S.claimsFor)}">Back to claims</button></div>`);
-  let src=''; try{ const d=await db.doc('proofs/'+id).get(); src=d.exists?String(d.data().img||''):''; }catch(e){}
+  let src=''; try{ const d=await db.doc('proofs/'+id).get(); src=d.exists?safeImg(d.data().img):''; }catch(e){}
   const box=$('#proof-box'); if(!box) return;
   if(!src.startsWith('data:image/jpeg;base64,')){ box.textContent='The screenshot could not be opened.'; return; }
   const im=document.createElement('img'); im.alt='Screenshot sent by the member'; im.style.cssText='max-width:100%;border-radius:10px;border:1px solid var(--line)'; im.src=src;
@@ -744,7 +749,7 @@ function reminderText(a){
   L.push('','Thank you to the '+Object.keys(paid).length+' who have paid.');
   return L.join('\n');
 }
-const csv=rows=>'﻿'+rows.map(r=>r.map(c=>{ c=String(c??''); return /[",\n]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c; }).join(',')).join('\r\n');
+const csv=rows=>'﻿'+rows.map(r=>r.map(c=>{ c=String(c??''); if(/^[=+\-@\t\r]/.test(c)&&isNaN(Number(c))) c="'"+c; return /[",\n]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c; }).join(',')).join('\r\n');
 function backupFile(kind){
   const ms=[...S.members].sort(byName), as=[...S.appeals].sort((a,b)=>String(a.opened||'').localeCompare(String(b.opened||'')));
   if(kind==='members') return csv([['Name','Rank','Force No.','Command','Status','Date of birth','Date of death','Phone','Contributed for','Own contributions','Note'],
@@ -1350,7 +1355,7 @@ document.addEventListener('submit',async e=>{
     else if(fid==='login-form') await auth.signInWithEmailAndPassword($('#login-email').value.trim(),$('#login-pass').value);
     else {
       const name=$('#signup-name').value.trim(); if(!name) throw {userMessage:'Enter your name.'};
-      S.signupName=name;
+      S.signupName=name.slice(0,100);
       const c=await auth.createUserWithEmailAndPassword($('#signup-email').value.trim(),$('#signup-pass').value);
       try{ await c.user.updateProfile({displayName:name}); }catch(x){}
     }
