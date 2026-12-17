@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-wfByVfJXvoyJAUMz8CVZDeHkWOWpVwEErU/i6U2eOpE=' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://npf-course-55.firebaseapp.com; frame-src https://npf-course-55.firebaseapp.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-1YbhTAGG8320MhoBD9EtEqJIQa6l+IpEHDUSGJYFTww=' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://npf-course-55.firebaseapp.com; frame-src https://npf-course-55.firebaseapp.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Course 55">
@@ -190,7 +190,7 @@ function merge(){
 }
 function stopSubs(){ unsubs.forEach(u=>u()); unsubs=[]; clearTimeout(subTimer); S.got=new Set(); S.problem=''; }
 function startSubs(){
-  stopSubs(); S.need=S.admin?8:7;
+  stopSubs(); setTimeout(syncPush,1500); S.need=S.admin?8:7;
   subTimer=setTimeout(()=>{ if(S.got.size<S.need){ S.problem='slow'; render(); } },10000);
   const got=k=>{ S.got.add(k); S.problem=''; if(S.got.size>=S.need) clearTimeout(subTimer); };
   const dead=e=>{ clearTimeout(subTimer); if(e&&e.code==='permission-denied'){ enter(auth.currentUser); return; } S.problem='error'; render(); };
@@ -467,6 +467,14 @@ async function pushSheet(){
     setTimeout(()=>openSheet('<h2>Notification queued</h2><p class="note">It will reach members\u2019 phones within about 15 minutes.</p><div class="actions"><button class="btn" type="button" data-act="sheet-close">Close</button></div>'),0);
   }:null);
 }
+const pushTag=()=>S.admin&&auth.currentUser?{ex:auth.currentUser.uid}:(S.me?{mid:S.me}:{});
+async function syncPush(){
+  try{ if(!pushOK()||Notification.permission!=='granted'||!auth.currentUser) return;
+    const reg=await navigator.serviceWorker.getRegistration(); const sub=reg&&await reg.pushManager.getSubscription(); if(!sub) return;
+    const j=sub.toJSON(), tag=pushTag(); if(!tag.mid&&!tag.ex) return;
+    await db.doc('pushsubs/'+await subId(j.endpoint)).set({endpoint:j.endpoint,p256dh:j.keys.p256dh,auth:j.keys.auth,at:now(),...tag},{merge:true});
+  }catch(e){}
+}
 async function pushOn(b){
   const err=$('#push-err'), show=m=>{ if(err){ err.textContent=m; err.hidden=false; } b.disabled=false; b.textContent='Turn on notifications'; };
   b.disabled=true; b.textContent='Turning on\u2026';
@@ -476,7 +484,7 @@ async function pushOn(b){
     const reg=await swReady();
     const sub=await reg.pushManager.getSubscription()||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64u(VAPID_PUBLIC)});
     const j=sub.toJSON();
-    await db.doc('pushsubs/'+await subId(j.endpoint)).set({endpoint:j.endpoint,p256dh:j.keys.p256dh,auth:j.keys.auth,at:now()});
+    await db.doc('pushsubs/'+await subId(j.endpoint)).set({endpoint:j.endpoint,p256dh:j.keys.p256dh,auth:j.keys.auth,at:now(),...pushTag()},{merge:true});
     pushSheet();
   }catch(x){ show((x&&x.userMessage)||(x&&x.code==='permission-denied'?'The new access rules have not been published in Firebase yet.':'Could not turn on notifications. Check your internet and try again.')); }
 }
@@ -485,6 +493,22 @@ async function pushOff(b){
   try{ const reg=await navigator.serviceWorker.getRegistration(); const sub=reg&&await reg.pushManager.getSubscription();
     if(sub){ const id=await subId(sub.endpoint); await sub.unsubscribe(); await db.doc('pushsubs/'+id).delete().catch(()=>{}); } }catch(e){}
   pushSheet();
+}
+function statementSheet(mid,yr){
+  const m=memberById(mid); if(!m) return;
+  const fd=d=>{ const t=new Date(d+'T00:00:00'); return isNaN(t)?String(d||''):t.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}); };
+  const rows=S.appeals.map(a=>({a,p:(a.paid||{})[mid]})).filter(x=>x.p).map(x=>({title:x.a.title||'Appeal',d:String(x.p.d||x.a.opened||''),amt:Number(x.p.a)||0}));
+  const years=[...new Set([String(new Date().getFullYear()),...rows.map(r=>r.d.slice(0,4)).filter(v=>/^\d{4}$/.test(v))])].sort().reverse();
+  const y=years.includes(yr)?yr:years[0];
+  const list=rows.filter(r=>r.d.slice(0,4)===y).sort((p,q)=>p.d.localeCompare(q.d));
+  const total=list.reduce((t,r)=>t+r.amt,0), name=[m.rank,m.name].filter(Boolean).join(' '), course=S.meta.name||'NPF Course 55';
+  const text=[course+': contribution statement for '+y,name+(m.forceNo&&(S.admin||mid===S.me)?' ('+m.forceNo+')':''),'',...list.map(r=>fd(r.d)+' \u2013 '+r.title+' \u2013 '+naira(r.amt)),'','Total: '+naira(total)+' in '+list.length+(list.length===1?' appeal':' appeals')].join('\n');
+  openSheet(`<h2>Contribution statement</h2><p class="note">${esc(name)}</p>
+    <label>Year<select id="st-year" data-id="${esc(mid)}">${years.map(v=>opt(v,y)).join('')}</select></label>
+    <div class="panel">${list.length?list.map(r=>`<div class="row"><span class="row-main"><b>${esc(r.title)}</b><small>${esc(fd(r.d))}</small></span><b class="num">${naira(r.amt)}</b></div>`).join(''):empty('Nothing recorded in '+esc(y),'Payments confirmed by the excos show here.')}</div>
+    <p><b>Total for ${esc(y)}: <span class="num">${naira(total)}</span></b> \u00b7 ${list.length} ${list.length===1?'appeal':'appeals'}</p>
+    <label>Statement to share<textarea id="r-text" readonly rows="6">${esc(text)}</textarea></label>
+    <div class="actions"><button class="btn" type="button" data-act="copy-area">Copy statement</button><button class="btn ghost" type="button" data-act="sheet-close">Close</button></div>`);
 }
 function logSheet(){
   openSheet(`<h2>Activity log</h2><p class="note">Every change made by an exco, newest first. Nobody can edit or delete these entries.</p>
@@ -656,7 +680,8 @@ function memberExtras(m){
   if(m.status==='deceased'){ const t=S.tributes[m.id];
     if(t&&t.text) h+=`<h3>In loving memory</h3>${t.hasImg?'<div id="trib-img" class="note">Loading photo…</div>':''}<p class="notice-body">${esc(t.text)}</p>`;
     if(S.admin) h+=`<div class="actions"><button class="btn small ghost" type="button" data-act="tribute" data-id="${esc(m.id)}">${t?'Edit tribute':'Add a tribute'}</button></div>`; }
-  else if(S.admin&&norm(m.forceNo).length>=3){ const set=S.pinSet.has(norm(m.forceNo));
+  if(S.admin&&m.status!=='deceased') h+=`<div class="actions"><button class="btn small ghost" type="button" data-act="statement" data-id="${esc(m.id)}">Year statement</button></div>`;
+  if(m.status!=='deceased'&&S.admin&&norm(m.forceNo).length>=3){ const set=S.pinSet.has(norm(m.forceNo));
     h+=`<div class="between"><span class="note">PIN: ${set?'set':'not set yet'}</span>${set?`<button class="btn small ghost" type="button" data-act="pin-reset" data-id="${esc(m.id)}">Reset PIN</button>`:''}</div>`; }
   return h;
 }
@@ -822,7 +847,7 @@ function myRecord(){
     <div class="between" style="color:inherit"><h2>${esc([m.rank,m.name].filter(Boolean).join(' '))}</h2><button class="link" data-act="member" data-id="${esc(m.id)}">My payments</button></div>
     <p class="note">You have contributed ${naira(total)} in ${n} of ${S.appeals.length} appeals.</p>
     ${S.myChange?'<p class="note">Your detail update is waiting for an exco to approve it.</p>':''}
-    <div class="actions"><button class="btn small ghost" data-act="my-details">Update my details</button><button class="btn small ghost" data-act="support-new">Ask for support</button><button class="btn small ghost" data-act="pin-change">Change PIN</button><button class="btn small ghost" data-act="push">Notifications</button></div></div>
+    <div class="actions"><button class="btn small ghost" data-act="my-details">Update my details</button><button class="btn small ghost" data-act="support-new">Ask for support</button><button class="btn small ghost" data-act="pin-change">Change PIN</button><button class="btn small ghost" data-act="push">Notifications</button><button class="btn small ghost" data-act="statement" data-id="${esc(S.me)}">My statement</button></div></div>
     ${owing.length?owing.map(a=>`<button class="row" data-act="appeal" data-id="${esc(a.id)}"><span class="row-main"><b>${esc(a.title)}</b><small>${[Number(a.perMember)?'Suggested '+naira(a.perMember):'',a.deadline?'Closes '+fdate(a.deadline):''].filter(Boolean).join(' · ')}</small></span>${waiting(a.id,m.id)?'<span class="pill type">Awaiting confirmation</span>':'<span class="pill unpaid">Not paid</span>'}</button>`).join(''):'<div class="row"><span class="row-main"><small>You are up to date on every open appeal.</small></span><span class="pill paid">Up to date</span></div>'}
   </section>`;
 }
@@ -1298,7 +1323,7 @@ sheet.addEventListener('submit',async e=>{
   try{ await sheet._submit(f); closeSheet(); }catch(x){ fail(x); btn.disabled=false; }
 });
 sheet.addEventListener('click',e=>{ if(e.target===sheet) closeSheet(); });
-document.addEventListener('change',e=>{ if(e.target.id==='f-status') $('#dod-wrap').hidden=e.target.value!=='deceased'; if(e.target.id==='sum-month') $('#r-text').value=summaryText(e.target.value); });
+document.addEventListener('change',e=>{ if(e.target.id==='st-year') statementSheet(e.target.dataset.id,e.target.value); if(e.target.id==='f-status') $('#dod-wrap').hidden=e.target.value!=='deceased'; if(e.target.id==='sum-month') $('#r-text').value=summaryText(e.target.value); });
 document.addEventListener('input',e=>{
   if(e.target.id==='q-members'){ S.q=e.target.value; $('#list').innerHTML=views.members.list(); }
   if(e.target.id==='q-pay'){ S.payQ=e.target.value; $('#list').innerHTML=views.contributions.list(); }
@@ -1355,6 +1380,7 @@ document.addEventListener('click',async e=>{
     case 'log': logSheet(); break;
     case 'notes': notesSheet(); break;
     case 'push': pushSheet(); break;
+    case 'statement': statementSheet(id); break;
     case 'push-on': pushOn(b); break;
     case 'push-off': pushOff(b); break;
     case 'note-new': noteForm(); break;
