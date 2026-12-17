@@ -1,0 +1,47 @@
+name: Copy app to Firebase link
+
+# Every time the app files change on GitHub, copy them to https://npf-course-55.web.app
+# (the backup address for networks such as Glo that block github.io).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.html'
+      - 'sw.js'
+      - 'manifest.json'
+      - 'icon.png'
+      - 'icon-192.png'
+      - 'icon-maskable.png'
+  workflow_dispatch:          # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare the files
+        run: |
+          mkdir -p _site/public
+          cp index.html sw.js manifest.json icon.png icon-192.png icon-maskable.png _site/public/
+          echo '{"projects":{"default":"npf-course-55"}}' > _site/.firebaserc
+          echo '{"hosting":{"public":"public","headers":[{"source":"**","headers":[{"key":"X-Content-Type-Options","value":"nosniff"},{"key":"Referrer-Policy","value":"strict-origin-when-cross-origin"},{"key":"X-Frame-Options","value":"DENY"},{"key":"Permissions-Policy","value":"camera=(), microphone=(), geolocation=()"},{"key":"Strict-Transport-Security","value":"max-age=31536000"}]},{"source":"**/*.@(html|js|json)","headers":[{"key":"Cache-Control","value":"no-cache"}]}]}}' > _site/firebase.json
+      - name: Copy to Firebase
+        working-directory: _site
+        env:
+          SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          printf '%s' "$SA" > "$RUNNER_TEMP/sa.json"
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sa.json"
+          npx --yes firebase-tools@15 deploy --only hosting --project npf-course-55 --non-interactive
+          rm -f "$RUNNER_TEMP/sa.json"
